@@ -139,8 +139,18 @@ def test_the_tp1_launcher_exchanges_through_its_own_mailbox():
     assert {(k.tp, k.allreduce) for k in la.all_keys()} == {(1, "bf16")}
     assert la.peers.nbytes == PEER_HEAD + exchange.mailbox_bytes(1)
     assert la.peer_table.tolist() == [BASES[0] + PEER_HEAD, 0, 0, 0]
-    assert la.scratch.numel() == K.scratch_bytes(L.shard(1), 64)
+    assert la.scratch.numel() == K.scratch_bytes(L.shard(1), (1, 64))
     assert la.qkv.shape == (64, 13312) and la.ixqk.shape == (64, 640)
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("top", [17, 18, 19, 20, 24])
+def test_the_scratch_holds_every_width(tp, top):
+    """A step of up to 16 rows can need more scratch than a wider one."""
+    la = _launcher(widths=(1, 16, top), tp=tp)
+    for w in la.widths:
+        for name, (off, n) in K.scratch_layout(la.shard, w).items():
+            assert off + n <= la.scratch.numel(), (w, name)
 
 
 def test_an_odd_launch_count_is_refused():
@@ -150,7 +160,8 @@ def test_an_odd_launch_count_is_refused():
 
 def test_the_static_arguments_are_the_abi():
     la = _launcher(widths=(1, 16))
-    assert la.scratch.numel() == K.scratch_bytes(la.shard, 16) and not la.scratch.any()
+    assert la.scratch.numel() == K.scratch_bytes(la.shard, (1, 16))
+    assert not la.scratch.any()
     assert la.x.shape == (16, 2560) and la.qkv.shape == (16, 6656)
     assert la.ixqk.shape == (16, 640)
     assert {w: t.dtype for w, t in la.st_idx.items()} == {
