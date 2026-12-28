@@ -83,7 +83,7 @@ class Launcher:
         top = max(self.widths)
         # zeroed: the MoE's split-unit marks are compared against step tags
         self.scratch = torch.zeros(
-            K.scratch_bytes(top), dtype=torch.uint8, device=device
+            K.scratch_bytes(self.widths), dtype=torch.uint8, device=device
         )
         self.x = torch.empty(top, L.HIDDEN, dtype=torch.bfloat16, device=device)
         # qsa_front's projections of x: qkv_proj's and index_qk_proj's outputs

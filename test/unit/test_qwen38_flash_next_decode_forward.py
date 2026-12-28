@@ -130,6 +130,15 @@ def test_the_exchange_stays_bf16_and_the_fault_injection_reaches_the_builds(
             assert k.allreduce == "bf16" and (k.fault_site, k.fault_after) == fault
 
 
+@pytest.mark.parametrize("top", [17, 18, 19, 20, 24])
+def test_the_scratch_holds_every_width(top):
+    """A step of up to 16 rows can need more scratch than a wider one."""
+    la = _launcher(widths=(1, 16, top))
+    for w in la.widths:
+        for name, (off, n) in K.scratch_layout(w).items():
+            assert off + n <= la.scratch.numel(), (w, name)
+
+
 def test_an_odd_launch_count_is_refused():
     with pytest.raises(ValueError, match="5 launches"):
         _launcher(kinds=["gdn", "gdn", "gdn", "qsa"])
@@ -137,7 +146,7 @@ def test_an_odd_launch_count_is_refused():
 
 def test_the_static_arguments_are_the_abi():
     la = _launcher(widths=(1, 16))
-    assert la.scratch.numel() == K.scratch_bytes(16) and not la.scratch.any()
+    assert la.scratch.numel() == K.scratch_bytes((1, 16)) and not la.scratch.any()
     assert la.x.shape == (16, 2560) and la.qkv.shape == (16, 6656)
     assert la.ixqk.shape == (16, 640)
     assert {w: t.dtype for w, t in la.st_idx.items()} == {
