@@ -335,6 +335,9 @@ def build(key: LayerBuild):
     if key.kind == "qsa_front":
         part_bytes = scratch_layout(S)["part"][1]
         assert qsa_.partial_words(S) * 4 <= part_bytes, "qsa_proj partials"
+    if key.kind == "gdn" and tiled.resident(S):
+        out_bytes = gdn.out_plan().partial_words(S) * 4
+        assert out_bytes <= scratch_layout(S)["mpart"][1], "out_proj partials"
     keyed = (*key_tuple(key), ("imports", SOURCES))
     ticks = deadline_ticks(key.wait_s)
 
@@ -495,10 +498,18 @@ def build(key: LayerBuild):
             end_phase(f"{tag}.mix_up")
             return pre_next
 
-        def back(weights, source, k, pending=None, name="out+allreduce+combine"):
+        def back(
+            weights,
+            source,
+            k,
+            pending=None,
+            name="out+allreduce+combine",
+            part=scr.part,
+            fold0=0,
+        ):
             xch = exchange(ATTN)
             tile = ex_.GroupTile(gl.aux.ptr, S)
-            gdn.out(g, gemm, weights, source, scr.part, tile, xch, k, 0, pending)
+            gdn.out(g, gemm, weights, source, part, tile, xch, k, fold0, pending)
             pre_down = ahead(hc.down_weights(m_di), hc.down_plan(S))
             hc.combine(g, xch, state, scr.inj_a, scr.rrms, S, key.hc_eps)
             issued = end_phase(name, lambda: hc.mix_issue(g, m_di, m_up, S))
@@ -596,6 +607,9 @@ def build(key: LayerBuild):
                 gdn.recur(g, w, b, aux_f32, S, key.gdn_eps, None, gtag)
                 source = tagged.Pairs(g, scr.core, VALUE_DIM, gtag)
                 name = "gdn+out+allreduce+combine"
+                # no grid barrier separates the two folds: counters of its own,
+                # and the MoE's partial buffer, idle until the MoE's phases
+                part, fold0 = scr.mpart, gdn.proj_plan().groups
             else:
                 gdn.proj(g, gemm, w, b, S, 0, proj_w)
                 end_phase("gdn_proj+conv")
@@ -604,7 +618,8 @@ def build(key: LayerBuild):
                 end_phase("gdn_recur")
                 source = tiled.Source(scr.core, VALUE_DIM)  # type: ignore[assignment]
                 name = "out+allreduce+combine"
-            mlp_half(back(out_w, source, VALUE_DIM, pending, name))
+                part, fold0 = scr.part, 0
+            mlp_half(back(out_w, source, VALUE_DIM, pending, name, part, fold0))
         if const_expr(key.kind == "qsa_back"):
             pending = back(
                 tiled.Bf16Weights(w_out, HIDDEN, QSA_CORE),
