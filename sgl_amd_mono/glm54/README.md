@@ -6,8 +6,9 @@ weights and runs layers 26 to 53 twice, so a step has 106 passes. Each pass is o
 ([`glm53/gfx950/kernel.py`](../glm53/README.md)), and the final norm, LM head and logits all-gather are one more. The
 NextN draft's steps run on the same launches. SGLang's forward runs prefill and every step of more than 12 rows.
 
-GLM-5.4 is not in SGLang's main yet: this package needs sgl-project/sglang#60922, or SGLang's ROCm image for the model
-(`lmsysorg/sglang-rocm:glm-5.4`).
+GLM-5.4 is not in SGLang's main yet. This package is tested on SGLang's ROCm image for the model
+(`lmsysorg/sglang-rocm:glm-5.4`). Upstream it needs sgl-project/sglang#60922 and the two-bank attention on ROCm, which
+is in the draft sgl-project/sglang#63022.
 
 ## Checkpoint
 

@@ -342,7 +342,7 @@ MODELS = {
     },
     "glm54": {
         "name": "GLM-5.4 (MXFP4)",
-        "blocked": "needs GLM-5.4 in SGLang (sgl-project/sglang#60922)",
+        "blocked": "needs GLM-5.4 in SGLang (sgl-project/sglang#60922, and sgl-project/sglang#63022 on ROCm)",
         # its launches are glm53's layer kernel
         "packages": ["glm54", "glm53"],
         "archs": [
