@@ -65,6 +65,8 @@ POSITIONS = [8447, 1500, 5000, 300, 8447, 2047, 2048, 9000]
 POSITIONS += [3000, 700, 4096, 2049, 6000, 1024, 8000, 2100]
 TOPK = 2048
 PAGE = 64
+# GLM-5.4's second pass: the keys of its own bank a row attends, its newest positions
+WINDOW = 128
 # --split-check's bound on a row's update against the wide launch's, relative per
 # row: none, a row's sums do not depend on the launch's other rows
 SPLIT_DELTA_REL = 0.0
@@ -117,9 +119,31 @@ def kinds_of(kind: str, n: int) -> list:
         return model_kinds(n)
     if kind == "full":
         return ["embed", "dense", "dense"] + model_kinds(n - 3)
+    if kind == "looped":  # GLM-5.4's first cycle (its indexer once), then its second
+        return ["index"] + ["shared"] * (n // 2 - 1) + ["loop"] * (n - n // 2)
     if kind == "embed":
         return ["embed"] + ["dense"] * (n - 1)
     return [] if kind == "head" else [kind] * n
+
+
+def as_glm54(args, width: int, dense: bool = False) -> None:
+    """The builds GLM-5.4's spec serves ``width`` rows with, as ``Model`` takes them: the
+    MoE's (MXFP4) or, with ``dense``, the dense layers' (block FP8)."""
+    from sgl_amd_mono.glm54 import spec
+
+    args.mxfp4 = args.native_fp4 = not dense
+    options = {"lean": True} if dense else spec.moe_options(width)
+    args.shared_terms = spec.SHARED_TERMS
+    args.build = {"rope_rows": True, **options}
+
+
+def rotary(key, positions, cos, sin):
+    """What a launch of build ``key`` takes: the tables, or with ``rope_rows`` the rows'
+    own factors."""
+    if not key.rope_rows:
+        return cos, sin
+    at = torch.tensor([p or 0 for p in positions], device=cos.device)
+    return cos[at], sin[at]
 
 
 def has_index(kind: str) -> bool:
@@ -145,7 +169,7 @@ def head_weights(rank: int, tp: int, device):
 
 
 def layer_weights(
-    layer: int, rank: int, tp: int, device, kind: str, mxfp4=False, raw=True
+    layer: int, rank: int, tp: int, device, kind: str, mxfp4=False, raw=True, terms=1
 ):
     """Layer ``layer``'s random tensors as this rank's shard (every rank draws the
     same): block-FP8 projections and experts read in place, W_UK / W_UV, the router
@@ -155,14 +179,15 @@ def layer_weights(
     the experts (or the dense MLP) MXFP4 as SGLang holds an MXFP4 checkpoint's, the
     raw tensors in ``keep[-4:]``. ``raw=False`` drops the experts' raw tensors (the
     references only ``check_mxfp4.py`` reads): kept, the 75 MoE layers' experts are
-    held twice and do not fit a GPU at TP2."""
+    held twice and do not fit a GPU at TP2. ``terms``: the shared expert's tensors
+    (``Glm53Build.shared_terms``)."""
     from sgl_amd_mono.glm53.gfx950.packing import pack_bf16, pack_fp8
     from sgl_amd_mono.glm53.gfx950.runner import Glm53Weights
 
     g = _gen(1000 * layer + 7, device)
     index = has_index(kind)
     heads, inter = GLM5_GLOBAL_HEADS // tp, GLM5_GLOBAL_INTER // tp
-    E = N_EXPERTS + 1
+    E = N_EXPERTS + terms
     qb_rows = heads * (NOPE_DIM + PE_DIM)
     w_qkv = _fp8(g, (QKV_A, HIDDEN), device)
     s_qkv = _scales(g, (-(-QKV_A // 128), HIDDEN // 128), HIDDEN, device)
@@ -270,13 +295,17 @@ class Pages:
         return int(self.table[req, pos // PAGE]) * PAGE + pos % PAGE
 
 
-def layer_caches(layer: int, pages: Pages, index: bool, device, kv_fp8: bool):
+def layer_caches(layer: int, pages, index: bool, device, kv_fp8: bool, loop=False):
     """SGLang's caches, random: the MLA cache [slots, 576] (bf16, or E4M3 without
     scales) and, on an indexer layer, the uint8 index cache [pages, 64, 132]
-    (a page's 64 x 128 E4M3 keys, then their 64 f32 scales)."""
+    (a page's 64 x 128 E4M3 keys, then their 64 f32 scales). ``loop``: a second pass's
+    layer, with the first pass's cache beside its own."""
     from sgl_amd_mono.glm53.gfx950.runner import KV_ROW, Glm53Caches
 
     g = _gen(1000 * layer + 11, device)
+    prefix = None
+    if loop:
+        prefix = layer_caches(layer + 500, pages, False, device, kv_fp8).kv
     n = pages.n_pages
     kv = torch.randn(n * PAGE, KV_ROW, generator=g, device=device, dtype=torch.bfloat16)
     if kv_fp8:
@@ -292,7 +321,7 @@ def layer_caches(layer: int, pages: Pages, index: bool, device, kv_fp8: bool):
         )
         idx[:, keys:].view(torch.float32).fill_(2.0**-6)
         idx = idx.view(n, PAGE, INDEX_DIM + 4)
-    return Glm53Caches(kv=kv, idx=idx)
+    return Glm53Caches(kv=kv, idx=idx, prefix=prefix)
 
 
 def make_step(positions: list, requests: list, pages: Pages, device):
@@ -330,6 +359,29 @@ def make_step(positions: list, requests: list, pages: Pages, device):
         topk=topk,
     )
     return step, topk.clone()
+
+
+def loop_step(step, positions: list, requests: list, pages: Pages, device):
+    """``step`` for a second pass's layers: the rows' slots in its own bank, whose pages
+    are numbered from the last one down (its ids are not the first pass's), and each
+    row's newest ``WINDOW`` positions there, its own first, with their count."""
+    import msgspec
+
+    def slot(r, p):
+        return (pages.n_pages - int(pages.table[r, p // PAGE])) * PAGE + p % PAGE
+
+    window = torch.zeros(len(positions), WINDOW + 1, dtype=torch.int32)
+    slots = torch.full((len(positions),), -1, dtype=torch.int64)
+    for s, (p, r) in enumerate(zip(positions, requests)):
+        if p is None:
+            continue
+        keys = [slot(r, q) for q in range(p, max(p - WINDOW, -1), -1)]
+        window[s, : len(keys)] = torch.tensor(keys, dtype=torch.int32)
+        window[s, WINDOW] = len(keys)
+        slots[s] = slot(r, p)
+    return msgspec.structs.replace(
+        step, slots=slots.to(device), window=window.to(device)
+    )
 
 
 def rope(max_pos: int, device):
@@ -383,14 +435,20 @@ class Model:
         live = [p for p in positions if p is not None]
         self.pages = pages = Pages(max(requests) + 1, max(live) + W + 1, device)
         self.caches = [
-            layer_caches(first + i, pages, has_index(k), device, args.kv == "fp8")
+            layer_caches(
+                first + i, pages, has_index(k), device, args.kv == "fp8", k == "loop"
+            )
             for i, k in enumerate(kinds)
         ]
         self.cos, self.sin = rope(max(live) + W + 1, device)
         self.step_tables, self.topk0 = make_step(positions, requests, pages, device)
+        self.loop_tables = loop_step(
+            self.step_tables, positions, requests, pages, device
+        )
         mxfp4 = getattr(args, "mxfp4", False)
+        terms = getattr(args, "shared_terms", 1)
         self.weights = [
-            layer_weights(first + i, rank, tp, device, k, mxfp4, raw)
+            layer_weights(first + i, rank, tp, device, k, mxfp4, raw, terms)
             for i, k in enumerate(kinds)
         ]
         vocab_rows = VOCAB // tp
@@ -415,9 +473,13 @@ class Model:
                 native_fp4=w.mxfp4
                 and not w.dense
                 and getattr(args, "native_fp4", False),
+                window=WINDOW if kind == "loop" else 0,
+                shared_terms=1 if w.dense else terms,
+                **getattr(args, "build", {}),
             )
             self.runtimes[kind] = Glm53Runtime(key, rank, group, device)
             self.runtimes[kind].set_deadline(args.deadline)
+            self.rotary = rotary(key, positions, self.cos, self.sin)
         self.ops, ordinal = [], {k: 0 for k in self.runtimes}
         for kind, w in zip(kinds, self.weights):
             self.ops.append(Glm53LayerOp(self.runtimes[kind], w, ordinal[kind]))
@@ -457,7 +519,8 @@ class Model:
         st.topk.copy_(self.topk0)
         h = self.h if h is None else h
         for i, op in enumerate(self.ops):
-            h = op.launch(h, self.caches[i], self.cos, self.sin, st)
+            tables = self.loop_tables if self.kinds[i] == "loop" else st
+            h = op.launch(h, self.caches[i], *self.rotary, tables)
             if after is not None:
                 after(i, h)
         if self.head is not None:
@@ -530,24 +593,30 @@ def _changed_slots(before: torch.Tensor, after: torch.Tensor, index: bool) -> se
 
 def writes_only_its_rows(model: Model) -> bool:
     """Each launch of one step writes exactly its live rows' MLA and index cache rows
-    (filled with 0xFF bytes first, as earlier steps wrote the same values); a shared
-    launch leaves the top-k as it was."""
-    st = model.step_tables
-    slots = st.slots[st.slots >= 0]
-    live = set(slots.tolist())
-    for c in model.caches:
+    (filled with 0xFF bytes first, as earlier steps wrote the same values), a second
+    pass's in its own bank and none in the first pass's; a launch without an indexer
+    leaves the top-k as it was."""
+    st, rows = model.step_tables, []
+    for kind, c in zip(model.kinds, model.caches):
+        slots = (model.loop_tables if kind == "loop" else st).slots
+        slots = slots[slots >= 0]
+        rows.append(slots)
         c.kv.view(torch.uint8)[slots] = 0xFF
         if c.idx is not None:
             c.idx.view(c.idx.shape[0], -1)[_index_at(slots)] = 0xFF
     before = [
-        (c.kv.clone(), c.idx.clone() if c.idx is not None else None)
+        tuple(None if t is None else t.clone() for t in (c.kv, c.idx, c.prefix))
         for c in model.caches
     ]
     topk = []
     model.step(after=lambda i, _: topk.append(st.topk.clone()))
     torch.cuda.synchronize()
     ok = True
-    for i, (c, (kv, idx)) in enumerate(zip(model.caches, before)):
+    for i, (c, (kv, idx, prefix)) in enumerate(zip(model.caches, before)):
+        live = set(rows[i].tolist())
+        if prefix is not None and not torch.equal(prefix, c.prefix):
+            print(f"launch {i}: wrote the first pass's cache")
+            ok = False
         wrote = [("MLA", _changed_slots(kv, c.kv, False))]
         if idx is not None:
             wrote.append(("index", _changed_slots(idx, c.idx, True)))
@@ -558,8 +627,8 @@ def writes_only_its_rows(model: Model) -> bool:
                 )
                 ok = False
         prev = model.topk0 if i == 0 else topk[i - 1]
-        if model.kinds[i] == "shared" and not torch.equal(topk[i], prev):
-            print(f"launch {i}: a shared launch wrote the top-k", flush=True)
+        if not has_index(model.kinds[i]) and not torch.equal(topk[i], prev):
+            print(f"launch {i}: a launch without an indexer wrote it", flush=True)
             ok = False
     return ok
 
@@ -945,7 +1014,16 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument(
         "--kind",
-        choices=("shared", "index", "model", "dense", "embed", "full", "head"),
+        choices=(
+            "shared",
+            "index",
+            "model",
+            "looped",
+            "dense",
+            "embed",
+            "full",
+            "head",
+        ),  # fmt: skip
         default="shared",
     )
     ap.add_argument("--rows", default="2,4,8", help="comma-separated widths")
@@ -970,6 +1048,7 @@ def main() -> int:
     ap.add_argument("--dump", default="", help="write the digests into DIR")
     ap.add_argument("--perturb", action="store_true", help="negate one input value")
     ap.add_argument("--similar", type=float, default=0.0, help="rows routing alike")
+    ap.add_argument("--glm54", action="store_true", help="GLM-5.4's builds")
     ap.add_argument("--compare", nargs=2, metavar=("A_DIR", "B_DIR"))
     ap.add_argument(
         "--positions", default="", help="comma-separated live-row positions"
@@ -1002,6 +1081,8 @@ def main() -> int:
         (W, r) for W in map(int, args.rows.split(",")) for r in args.rowsets.split(",")
     ]:
         positions, requests = rows_of(W, rowset)
+        if args.glm54 or args.kind == "looped":
+            as_glm54(args, W, dense=args.kind in ("dense", "embed"))
         model = Model(
             kinds,
             positions,

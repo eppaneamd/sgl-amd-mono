@@ -280,8 +280,8 @@ checks (the table above). The PR test runs every entry but those with
 `"pr": False`: a model InferenceX lists as deprecated (DeepSeek-V4-Pro, Kimi-K3),
 one InferenceX does not benchmark (Qwen3.8-2.4T-A95B), or one whose kernel
 cases run under another entry (GLM-5.3 MXFP4 TP8, Kimi-K3 Quark). Entries with
-kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash)
-stay in; their server checks warn. A dispatch with
+kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash,
+GLM-5.4) stay in; their server checks warn. A dispatch with
 `models` still runs it, and the weekly run runs those it lists. Of the others:
 
 - a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs every check;

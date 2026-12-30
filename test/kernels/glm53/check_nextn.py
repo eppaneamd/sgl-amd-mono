@@ -42,6 +42,8 @@ VOCAB = C.VOCAB
 ROWS = {"index": {w: ("v4", "v4p") for w in (4, 8, 12, 16)}, "shared": {}}
 for _w in (2, 4):
     ROWS["shared"][_w] = ("p0", "p1")
+# GLM-5.4's further widths (``--rope-rows``): chains of 2, 6 and 5 rows
+GLM54_ROWS = {2: ("v2", "v2p1"), 6: ("v6", "v6p1"), 10: ("v5", "v5p1")}
 
 
 def rows_of(width: int, rowset: str):
@@ -124,9 +126,14 @@ class Draft:
             rt.set_deadline(args.deadline)
             return rt
 
+        own = getattr(args, "rope_rows", False)
         self.nextn = Glm53LayerOp(
-            build(eh=True, tokens=True, vocab_rows=VOCAB // tp), w, 0, self.eh
+            build(eh=True, tokens=True, vocab_rows=VOCAB // tp, rope_rows=own),
+            w,
+            0,
+            self.eh,
         )
+        self.rotary = C.rotary(self.nextn.rt.key, positions, self.cos, self.sin)
         self.plain = Glm53LayerOp(build(), w, 0)
         head = C.head_weights(rank, tp, device)
         self.head = Glm53HeadOp(build(head=True, vocab_rows=head.w_head.shape[0]), head)
@@ -150,7 +157,7 @@ class Draft:
     def run_nextn(self):
         self.st.topk.copy_(self.topk0)
         x = self.nextn.launch(
-            self.ids, self.caches, self.cos, self.sin, self.st, h_prev=self.h
+            self.ids, self.caches, *self.rotary, self.st, h_prev=self.h
         )
         return x
 
@@ -390,7 +397,14 @@ def main() -> int:
     ap.add_argument(
         "--native-fp4", action="store_true", help="MXFP8 x MXFP4 MFMA (with --mxfp4)"
     )
+    ap.add_argument(
+        "--rope-rows",
+        action="store_true",
+        help="the NextN launch on the rows' own rotary factors (GLM-5.4's)",
+    )
     args = ap.parse_args()
+    if args.rope_rows:
+        ROWS["index"].update(GLM54_ROWS)
     if args.positions:
         C.POSITIONS = [int(p) for p in args.positions.split(",")]
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
