@@ -26,27 +26,18 @@ from __future__ import annotations
 import functools
 import importlib.util
 import logging
-import os
 from typing import Optional
 
 import msgspec
 import torch
+from sglang.kernels.plugin_kernels.amd.spec import (
+    DeviceLimits,
+    Feature,
+    MonoSpec,
+    Requirements,
+)
 
-try:
-    from sglang.kernels.plugin_kernels.amd.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Requirements,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.monokernels.spec import (
-        DeviceLimits,
-        Feature,
-        MonoSpec,
-        Requirements,
-    )
-
+from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53 import spec as glm53
 from sgl_amd_mono.glm54.config import TEXT_CONFIG, WINDOW
@@ -80,7 +71,7 @@ TUNED_MOE = {
 # The SGLang names this module reads beside ``glm53/spec.py``'s (test/unit/test_contract.py
 # pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/amd/spec.py|srt/monokernels/spec.py": (
+    "kernels/plugin_kernels/amd/spec.py": (
         "DeviceLimits",
         "Feature",
         "MonoSpec",
@@ -325,7 +316,7 @@ class _Built:
         self.max_position = context_len - 1
         self.widths = tuple(sorted(rows))
         self.max_rows = self.widths[-1]
-        self.check_slots = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
+        self.check_slots = check_enabled()
         rotary = self.model.layers[0].self_attn.rotary_emb
         # [positions, 64]: cos, then sin
         self.cos_sin = rotary.cos_sin_cache.to(torch.bfloat16).contiguous()

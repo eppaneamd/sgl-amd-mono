@@ -96,7 +96,7 @@ class TestMonokernelMtp(CustomTestCase):
                 sgl_eval_thinking=True,
             )
         )
-        info = requests.get(DEFAULT_URL_FOR_TEST + "/get_server_info").json()
+        info = requests.get(DEFAULT_URL_FOR_TEST + "/server_info").json()
         accept = info["internal_states"][0]["avg_spec_accept_length"]
         print(f"{metrics=} {accept=}")
         self.assertGreater(metrics["score"], GSM8K_BOUND)

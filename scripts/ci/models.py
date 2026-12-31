@@ -36,6 +36,7 @@ COMMON_KERNEL_TESTS = [
     "test/kernels/test_guard_hip.py",
     "test/kernels/test_guard_multi_rank.py",
     "test/kernels/test_compiled_dispatch.py",
+    "test/kernels/test_stamps_sqtt.py",
 ]
 # What `common` leaves out of a PR (pytest -k) and runs in the nightly and weekly: the
 # TP4 fault sweep, 8 fault runs in about 9 minutes. The TP2 fault test and the clean
@@ -63,7 +64,8 @@ def checks_for(
 ):
     """The checks a job runs, in order. ``run``: pr, nightly or weekly. ``speed``
     and ``accuracy`` add server-speed and server-accuracy in a PR; the nightly has
-    server-accuracy (GSM8K), the weekly run both.
+    server-accuracy (GSM8K) and one-sided server-speed (main against the cached
+    monokernel-off reference), and the weekly run runs every benchmark on and off.
     The nightly and weekly start with the sgl-amd-mono baked into the SGLang image."""
     main = run != "pr"
     if model == "common":
@@ -79,13 +81,20 @@ def checks_for(
     ]
     if accuracy or main:
         checks.append("server-accuracy")
-    if speed or run == "weekly":
+    if speed or main:
         checks.append("server-speed")
     return checks
 
 
-# Paths whose change runs every model.
+# Paths whose change triggers the canary gate (or every model with `run-ci-all`).
 SHARED_PATHS = ("sgl_amd_mono/common/", "sgl_amd_mono/__init__.py", "pyproject.toml")
+
+# Representative models gated on SHARED_PATHS or >MAX_PACKAGES_MEASURED refactors
+# (instead of fanning out to all PR models on four MI355X nodes): both checkpoints
+# are cached on every CI node, together covering TP4 + TP8, MLA + SWA/global GQA
+# + DSpark verify, and 14/15 modules under common/ (including common/sglang_types.py;
+# common/code_addr.py is muse_spark-only).
+CANARY_MODELS = ("deepseek_v41", "ergo")
 
 # A PR whose code changes in more model packages (sgl_amd_mono/<pkg>/) than this (a refactor or an
 # API move across packages) runs them as a shared-code change does: server-speed,
@@ -165,6 +174,9 @@ ALPHA = 0.05
 ITL_LOSS = 0.03
 PERF_LOSS = 0.05
 GAIN_TYPES = ("Perf", "Feat")
+# PR title types that run 2-sided server-speed by default (others opt in with
+# the `run-ci-perf` label or workflow_dispatch `speed=true`).
+SPEED_TYPES = ("Perf",)
 
 MODELS = {
     "ergo": {
@@ -263,16 +275,17 @@ MODELS = {
         # The DSpark verify steps' serving tests. The file launches its own servers,
         # one after the other, on the recipe of test/e2e/deepseek_v4_server.py (DSpark,
         # the shared expert fused; not the `args` above, which the other server
-        # checks serve): the span launches, the check hook, a stalled rank. That
-        # recipe hands its servers the draft of DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH.
+        # checks serve): the span launches, the check hook, a stalled rank at a step
+        # of one request and at a step of two. That recipe hands its servers the
+        # draft of DEEPSEEK_V4_PRO_DSPARK_MODEL_PATH.
         # Without the variable it names no draft checkpoint: the target's has to
         # hold the draft, as deepseek-ai/DeepSeek-V4-Pro-0813 does; where it does
         # not, SGLang refuses the first server as it reads its arguments.
         "e2e_tests": ["test/e2e/test_deepseek_v4_server.py"],
-        # A healthy run of the whole file from cold caches took 39 minutes (the three
-        # servers' launches and their requests); three hours leave room for three
-        # launches that load the checkpoint slowly
-        "server_tests_timeout": 180 * 60,
+        # Healthy runs of the whole file took 30 to 43 minutes (the four servers'
+        # launches and their requests); four hours leave room for four launches that
+        # load the checkpoint slowly
+        "server_tests_timeout": 240 * 60,
         "microbench": [],
         "evals": TEXT_EVALS,
         # decode steps of up to 8 rows
@@ -518,7 +531,24 @@ MODELS = {
         # the launches cover MI350X only; the CI nodes are MI355X
         "gpus": ["mi350x"],
         "paths": {},
-        "kernel_tests": ["test/kernels/test_minimax_m31_ffn.py"],
+        "kernel_tests": [
+            "test/kernels/test_minimax_m31_concat_gather.py",
+            "test/kernels/test_minimax_m31_concat_linear.py",
+            "test/kernels/test_minimax_m31_draft_block.py",
+            "test/kernels/test_minimax_m31_draft_commit.py",
+            "test/kernels/test_minimax_m31_draft_verify.py",
+            "test/kernels/test_minimax_m31_draft_walk.py",
+            "test/kernels/test_minimax_m31_experts.py",
+            "test/kernels/test_minimax_m31_ffn.py",
+            "test/kernels/test_minimax_m31_lm_head.py",
+            "test/kernels/test_minimax_m31_mxfp8_linear.py",
+            "test/kernels/test_minimax_m31_prefill_exchange.py",
+            "test/kernels/test_minimax_m31_qkv_insert.py",
+            "test/kernels/test_minimax_m31_residual.py",
+            "test/kernels/test_minimax_m31_sparse_attention.py",
+            "test/kernels/test_minimax_m31_verify_index.py",
+            "test/kernels/test_minimax_m31_vocab_gather.py",
+        ],
         "e2e_tests": ["test/e2e/test_minimax_m31_server.py"],
         "microbench": [],
         "evals": [],
@@ -527,10 +557,9 @@ MODELS = {
     },
     "qwen35_a17b_fp8": {
         "name": "Qwen3.5-397B-A17B (FP8)",
-        # the weekly run only (Saturdays), to keep the nightly's two nodes free
-        "weekly": True,
-        # set from the first weekly report
-        "baseline": {},
+        # Deprecated on AgentX (replaced by Qwen3.8-Flash-Next): not in the PR test,
+        # nightly, or weekly run. A dispatch with models=qwen35_a17b_fp8 still runs it.
+        "pr": False,
         "packages": ["qwen35_a17b"],
         "archs": ["Qwen3_5MoeForConditionalGeneration", "Qwen3_5ForCausalLMMTP"],
         "tp": 4,
@@ -554,11 +583,9 @@ MODELS = {
     },
     "qwen38_a95b_mxfp4": {
         "name": "Qwen3.8-2.4T-A95B (MXFP4)",
-        # the weekly run only (Saturdays): InferenceX does not benchmark it, so it
-        # is not in the PR test or the nightly. A dispatch with
-        # models=qwen38_a95b_mxfp4 still runs it.
+        # Not benchmarked on AgentX: not in the PR test, nightly, or weekly run. A
+        # dispatch with models=qwen38_a95b_mxfp4 still runs it.
         "pr": False,
-        "weekly": True,
         "packages": ["qwen38_a95b_mxfp4"],
         "archs": ["Qwen3_5MoeForCausalLM", "Qwen3_5ForCausalLMMTP"],
         "tp": 8,
@@ -603,6 +630,9 @@ MODELS = {
     },
     "qwen4_35b_a3b": {
         "name": "Qwen4-35B-A3B (BF16)",
+        # Not benchmarked on AgentX: not in the PR test, nightly, or weekly run. A
+        # dispatch with models=qwen4_35b_a3b still runs it.
+        "pr": False,
         "packages": ["qwen4_35b_a3b", "qwen4_exp"],
         "archs": ["Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"],
         "tp": 1,
@@ -657,9 +687,16 @@ if __name__ == "__main__":
     import sys
 
     # `python3 models.py paths MODEL|all`: the checkpoints (Hugging Face repo IDs) of a
-    # model, or of every model, that the CI nodes can serve
+    # model, or of every active CI model (`all`), that the CI nodes can serve
     if len(sys.argv) == 3 and sys.argv[1] == "paths":
-        served = [m for k, m in MODELS.items() if sys.argv[2] in (k, "all")]
+        if sys.argv[2] == "all":
+            served = [
+                m
+                for m in MODELS.values()
+                if m.get("pr", True) or m.get("nightly") or m.get("weekly")
+            ]
+        else:
+            served = [m for k, m in MODELS.items() if k == sys.argv[2]]
         served = [m["paths"] for m in served if not m.get("blocked")]
         print(*sorted({repo for paths in served for repo in paths.values()}))
     # `python3 models.py nightly|weekly [--models a,b] [--speed]`: the

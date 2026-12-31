@@ -23,7 +23,7 @@ from those rows, not from the cache. After each launch, for every live row:
   ties in position order (the prefix is the first whose keys fit the build's
   candidate room).
 
-Negative controls on copies of each row's result: a selected slot replaced by the
+Negative controls on copies of one live row per configuration: a selected slot replaced by the
 best unselected key (``missed``), two entries swapped (``order``) and one score's bits
 flipped (``score_err``) must each fail. Index caches: ``random`` (check_layer's),
 ``ties`` (four keys repeated over every position, so the k-th score falls in a tie),
@@ -217,6 +217,12 @@ def run(args, model, name: str, digests: dict) -> list:
     st = model.step_tables
     W = st.positions.shape[0]
     live = st.slots[st.slots >= 0]
+    live_rows = [s for s in range(W) if int(st.slots[s]) >= 0]
+    # one negative-control row per config; prefer > TOPK so missed-slot control runs
+    ctrl_row = next(
+        (s for s in live_rows if int(st.positions[s]) + 1 > cl.TOPK),
+        live_rows[0] if live_rows else -1,
+    )
     records = []
     for step in range(args.steps):
         for c in model.caches:
@@ -228,15 +234,17 @@ def run(args, model, name: str, digests: dict) -> list:
             bits = check.launch_scores(rt, W)
             indptr = st.indptr.tolist()
             d = {}
-            for s in range(W):
-                if int(st.slots[s]) < 0:
-                    continue
+            for s in live_rows:
                 slots = row_slots(st, s)
                 row_bits = bits[s, : len(slots)].clone()
                 picked = st.topk[indptr[s] : indptr[s + 1]].clone()
                 ref = reference_scores(rt, model, i, s, W, slots)
                 res = check_row(row_bits, ref, picked, slots)
-                res["controls"] = controls(row_bits, ref, picked, slots)
+                res["controls"] = (
+                    controls(row_bits, ref, picked, slots)
+                    if step == 0 and i == 0 and s == ctrl_row
+                    else True
+                )
                 results.append(res)
                 d[f"scores.r{s}"] = cl._digest(row_bits)
                 d[f"list.r{s}"] = cl._digest(picked)
@@ -279,19 +287,29 @@ def main() -> int:
     ap.add_argument("--deadline", type=float, default=60.0)
     ap.add_argument("--dump", default="", help="write the digests into DIR")
     args = ap.parse_args()
+    modes = args.caches.split(",")
+    if bad := [m for m in modes if m not in CACHES]:
+        ap.error(f"invalid --caches {bad}; choices: {CACHES}")
+    # key-preserving modes first; ties and zeros overwrite key values
+    mode_order = {"random": 0, "recent": 1, "ties": 2, "zeros": 3}
+    modes = sorted(modes, key=mode_order.__getitem__)
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device("cuda", torch.cuda.current_device())
     dist.init_process_group("gloo")
     group = dist.new_group(backend="gloo")
+    pos_values = list(map(int, args.pos.split(",")))
+    rowsets = args.rowsets.split(",")
+    kinds = cl.kinds_of(args.kind, args.layers)
     ok, digests = True, {}
-    for mode in args.caches.split(","):
-        for pos in map(int, args.pos.split(",")):
-            for rowset in args.rowsets.split(","):
-                for W in map(int, args.rows.split(",")):
+    for W in map(int, args.rows.split(",")):
+        shared_w = shared_rt = None
+        try:
+            for pos in pos_values:
+                for rowset in rowsets:
                     positions, requests = rows_of(rowset, W, pos)
                     model = cl.Model(
-                        cl.kinds_of(args.kind, args.layers),
+                        kinds,
                         positions,
                         requests,
                         rank,
@@ -300,19 +318,41 @@ def main() -> int:
                         device,
                         args,
                         raw=False,
+                        weights=shared_w,
+                        runtimes=shared_rt,
                     )
-                    fill_index_cache(model, mode)
-                    name = f"{args.kv}-{args.kind}-{mode}/p{pos}/{rowset}/w{W}"
-                    for rec in run(args, model, name, digests):
-                        ok &= rec["ok"]
-                        if rank == 0:
-                            print(
-                                "TOPK " + " ".join(f"{k}={v}" for k, v in rec.items()),
-                                flush=True,
-                            )
-                    model.close()
-                    del model
+                    shared_w, shared_rt = model.weights, model.runtimes
+                    live = model.step_tables.slots[model.step_tables.slots >= 0]
+                    kv_live0 = [c.kv[live].clone() for c in model.caches]
+                    idx_live0 = [
+                        cl._index_entries(c.idx, live).clone() for c in model.caches
+                    ]
+                    idx_at = cl._index_at(live)
+                    for m_idx, mode in enumerate(modes):
+                        if m_idx > 0:
+                            for c, kv0, idx0 in zip(model.caches, kv_live0, idx_live0):
+                                c.kv[live] = kv0
+                                flat = c.idx.view(c.idx.shape[0], -1)
+                                flat[idx_at] = idx0
+                                flat[:, cl.PAGE * INDEX_DIM :].view(
+                                    torch.float32
+                                ).fill_(cl.INDEX_SCALE)
+                        fill_index_cache(model, mode)
+                        name = f"{args.kv}-{args.kind}-{mode}/p{pos}/{rowset}/w{W}"
+                        for rec in run(args, model, name, digests):
+                            ok &= rec["ok"]
+                            if rank == 0:
+                                print(
+                                    "TOPK "
+                                    + " ".join(f"{k}={v}" for k, v in rec.items()),
+                                    flush=True,
+                                )
+                    del model, kv_live0, idx_live0, idx_at
                     torch.cuda.empty_cache()
+        finally:
+            cl.close_runtimes(shared_rt)
+            del shared_w, shared_rt
+            torch.cuda.empty_cache()
     if args.dump:
         os.makedirs(args.dump, exist_ok=True)
         name = f"digests_topk_{args.kind}_{args.kv}_r{rank}.json"

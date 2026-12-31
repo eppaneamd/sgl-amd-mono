@@ -37,6 +37,7 @@ in the weekly run, which sweeps every width.
 
 import argparse
 import hashlib
+import importlib
 import importlib.metadata
 import importlib.util
 import json
@@ -158,6 +159,37 @@ def _mask_tensors(msg):
         out.append(msg[i:j] + "tensor(?)")
         i = k + 1
     return "".join(out) + msg[i:]
+
+
+def _test_id_to_relpath(root: Path, tid: str) -> str | None:
+    """Map a JUnit testcase id (``test.unit.foo.Cls::bar`` or a file path on
+    collection error) back to its relative ``.py`` path under ``root``."""
+    head = tid.split("::", 1)[0]
+    if head.endswith(".py") and (root / head).is_file():
+        return Path(head).as_posix()
+    parts = head.split(".")
+    for n in range(len(parts), 0, -1):
+        rel = Path(*parts[:n]).with_suffix(".py")
+        if (root / rel).is_file():
+            return rel.as_posix()
+    return None
+
+
+def base_targets_for(pr_root: Path, base_root: Path, failed: list[str]) -> list[str]:
+    """The pytest paths to run on ``base_root`` for ``failed`` test ids.
+
+    Maps each failing test id to its ``.py`` file under ``pr_root`` and returns
+    the subset that exists on ``base_root`` (empty if every failing file is new
+    in the PR). Falls back to ``["test/unit"]`` if any id cannot be mapped, so
+    base failures are never misclassified as new.
+    """
+    mapped: set[str] = set()
+    for tid in failed:
+        rel = _test_id_to_relpath(pr_root, tid)
+        if rel is None:
+            return ["test/unit"]
+        mapped.add(rel)
+    return sorted(rel for rel in mapped if (base_root / rel).is_file())
 
 
 def versions(pr, base, mode):
@@ -315,6 +347,7 @@ class Run:
         }
         self.installed = None  # the checkout install() last installed
         self.install_failed = {}  # checkout -> why its install failed
+        self._unit_workers_cached: int | None = None
         for k, v in self.m.get("paths", {}).items():
             os.environ[k] = f"/hf-models/ready/{v}"  # slurm_job.sh downloaded it
 
@@ -390,12 +423,14 @@ class Run:
         first_failure=False,
         src=None,
         select="",
+        workers: int = 0,
     ):
         """Run ``files`` of the PR's checkout (or of ``src``), or the tests in them that
         ``select`` picks (pytest -k), stopping at the first failure if
-        ``first_failure`` (pytest -x), and record the counts, which tests
-        ran and which failed, as ``result["tests"][name]``. ``name`` is the
-        check's, and the log's."""
+        ``first_failure`` (pytest -x), optionally distributing across ``workers``
+        xdist workers (``-n <workers> --dist worksteal``), and record the counts,
+        which tests ran and which failed, as ``result["tests"][name]``. ``name``
+        is the check's, and the log's."""
         src = str(src or self.args.pr)
         files = [f for f in files if (Path(src) / f).exists()]
         if not files:
@@ -403,9 +438,10 @@ class Run:
         xml = self.logs / f"{name}.xml"
         x = "-x " if first_failure else ""
         k = f"-k {shlex.quote(select)} " if select else ""
+        n = f"-n {workers} --dist worksteal " if workers > 0 else ""
         rc = self.sh(
-            f"python3 -m pytest -v -rA --continue-on-collection-errors --junitxml={xml} {x}{k}"
-            + " ".join(files),
+            f"python3 -m pytest -v -rA --continue-on-collection-errors --junitxml={xml} {n}{x}{k}"
+            + " ".join(shlex.quote(f) for f in files),
             name,
             cwd=src,
             timeout=timeout,
@@ -883,13 +919,27 @@ class Run:
         )
         return src, image_baked_head(self.result.get("versions", {}))
 
+    def _unit_workers(self) -> int:
+        """xdist worker count for ``test/unit``, installing pytest-xdist at most once."""
+        if self._unit_workers_cached is not None:
+            return self._unit_workers_cached
+        if importlib.util.find_spec("xdist") is None:
+            self.sh("python3 -m pip install -q pytest-xdist", "setup", timeout=120)
+            importlib.invalidate_caches()
+        self._unit_workers_cached = (
+            min(8, os.cpu_count() or 1)
+            if importlib.util.find_spec("xdist") is not None
+            else 0
+        )
+        return self._unit_workers_cached
+
     def image_baked_mono_unit_tests(self, why):
         """The image's sgl-amd-mono: every test under its test/unit."""
         src, head = self.image_baked_mono()
         if src is None:
             return WARN, head
         name = "image-baked-mono-unit-tests"
-        self.pytest(name, ["test/unit"], 1800, src=src)
+        self.pytest(name, ["test/unit"], 1800, src=src, workers=self._unit_workers())
         state, text = tests_result(self.result, name)
         return state, head + text
 
@@ -908,26 +958,45 @@ class Run:
     def unit_tests(self, why):
         """Every test under test/unit, in the real image on a GPU node: the verdict
         (the CPU job, cpu_tests.py, is a PR's first look, without AITER). A PR
-        fails on the failures it adds: a test that fails the same way on its base
-        branch is named, and is the base branch's. The base runs first, before any
-        of the PR's code, so nothing the PR's tests leave behind reaches it."""
+        fails on the failures it adds: only when the PR has failures does it
+        re-run the failing test files on the base branch (falling back to all of
+        test/unit if a failure cannot be mapped to a file) and mark failures with
+        the same message as the base branch's."""
         a = self.args
-        if a.mode == "pr":
-            try:
-                self.install(a.base)
-                self.pytest("unit-tests-base", ["test/unit"], 1800, src=a.base)
-            except (RuntimeError, ET.ParseError) as e:  # no base: every failure counts
-                self.log(f"unit-tests on the base branch: {e}")
+        workers = self._unit_workers()
         self.install(a.pr)
-        self.pytest("unit-tests", ["test/unit"], 1800)
+        self.pytest("unit-tests", ["test/unit"], 1800, workers=workers)
         mine = self.result["tests"].get("unit-tests", {})
         # rc 1: every test ran and some failed; anything else is not comparable
         if a.mode == "pr" and mine.get("rc") == 1 and mine.get("failed_msgs"):
-            theirs = self.result["tests"].get("unit-tests-base", {}).get("failed_msgs")
+            targets = base_targets_for(
+                Path(a.pr), Path(a.base), sorted(mine["failed_msgs"])
+            )
+            if targets:
+                base_workers = (
+                    workers if (len(targets) > 1 or targets == ["test/unit"]) else 0
+                )
+                try:
+                    self.install(a.base)
+                    self.pytest(
+                        "unit-tests-base",
+                        targets,
+                        1800,
+                        src=a.base,
+                        workers=base_workers,
+                    )
+                except (
+                    RuntimeError,
+                    ET.ParseError,
+                ) as e:  # no base: every failure counts
+                    self.log(f"unit-tests on the base branch: {e}")
+            theirs = (
+                self.result["tests"].get("unit-tests-base", {}).get("failed_msgs") or {}
+            )
             mine["known_on_base"] = sorted(
                 i
                 for i, msg in mine["failed_msgs"].items()
-                if same_failure(msg, (theirs or {}).get(i))
+                if same_failure(msg, theirs.get(i))
             )
             self.save()
         return tests_result(self.result, "unit-tests")

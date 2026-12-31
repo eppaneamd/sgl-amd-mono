@@ -34,6 +34,14 @@ on:
         description: "Add GPQA, as the run-ci-extra label does"
         type: boolean
         default: false
+      speed:
+        description: "Add server-speed on non-[Perf] PRs, as the run-ci-perf modifier label does"
+        type: boolean
+        default: false
+      all_models:
+        description: "Run all PR/touched models on shared or broad changes instead of the 2-canary gate, as the run-ci-all modifier label does"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,12 +49,17 @@ permissions:
 concurrency:
   # Only runs that test: other label events, and pushes to a PR without the label,
   # must not cancel one. A new push cancels the run on the PR's previous head.
+  # `run-ci-perf` and `run-ci-all` are additive modifiers alongside `run-ci` or
+  # `run-ci-extra` (the runner hook requires `run-ci` or `run-ci-extra`).
   group: >-
     ${{ (github.event_name == 'workflow_dispatch'
-         || github.event.label.name == 'run-ci' || github.event.label.name == 'run-ci-extra'
-         || github.event.action != 'labeled'
-            && (contains(github.event.pull_request.labels.*.name, 'run-ci')
-                || contains(github.event.pull_request.labels.*.name, 'run-ci-extra')))
+         || ((contains(github.event.pull_request.labels.*.name, 'run-ci')
+              || contains(github.event.pull_request.labels.*.name, 'run-ci-extra'))
+             && (github.event.action != 'labeled'
+                 || github.event.label.name == 'run-ci'
+                 || github.event.label.name == 'run-ci-extra'
+                 || github.event.label.name == 'run-ci-perf'
+                 || github.event.label.name == 'run-ci-all')))
         && format('pr-test-amd-{0}', github.event.pull_request.number || inputs.pr)
         || github.run_id }}
   cancel-in-progress: true
@@ -83,7 +96,7 @@ jobs:
           labels="$(gh api "repos/$REPO/pulls/$PR" --jq '.labels[].name')"
           if grep -qxE 'run-ci|run-ci-extra' <<< "$labels"; then
             run=true
-            [[ "$ACTION" == labeled && "$LABEL" != run-ci && "$LABEL" != run-ci-extra ]] && run=false
+            [[ "$ACTION" == labeled && ! "$LABEL" =~ ^run-ci(-extra|-perf|-all)?$ ]] && run=false
             echo "run=$run" >> "$GITHUB_OUTPUT"
             echo "PR #$PR has the label; run the test: $run"
             exit 0
@@ -110,7 +123,7 @@ jobs:
       statuses: write
       actions: read
     outputs:
-      # the model jobs: [{model, checks}]; `common` is a job of its own, before them
+      # the model jobs: [{model, checks}]; `common` runs in parallel with them
       matrix: ${{ steps.scope.outputs.matrix }}
       common_checks: ${{ steps.scope.outputs.common_checks }}
       has_models: ${{ steps.scope.outputs.has_models }}
@@ -165,9 +178,19 @@ jobs:
         id: scope
         env:
           MODELS: ${{ inputs.models }}
+          SPEED_INPUT: ${{ inputs.speed || false }}
+          ALL_INPUT: ${{ inputs.all_models || false }}
         run: |
+          flags=()
+          pr_labels="$(jq -r '.labels[].name' pr.json)"
+          if [[ "$SPEED_INPUT" == true ]] || grep -qx 'run-ci-perf' <<< "$pr_labels"; then
+            flags+=(--speed)
+          fi
+          if [[ "$ALL_INPUT" == true ]] || grep -qx 'run-ci-all' <<< "$pr_labels"; then
+            flags+=(--all-models)
+          fi
           python3 harness/scripts/ci/scope.py --files files.json --title "$(cat title.txt)" \
-            --pr-dir pr --models "$MODELS" --out scope.json
+            --pr-dir pr --models "$MODELS" "${flags[@]+"${flags[@]}"}" --out scope.json
 
       - name: Image
         id: image
@@ -206,26 +229,25 @@ jobs:
             -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             -f description="$(cut -c1-140 <<< "Running: $models")" > /dev/null
 
-  # Two steps, the second starting only once the first passed, so a PR that breaks
-  # something fails without holding both GPU runners for hours.
-  # 1. `common`: unit-tests and the common kernel-tests, on a GPU node. A cluster job that never
-  #    ran (Slurm, the node) is no verdict on the PR: the job fails, and the model
-  #    jobs still run.
+  # `common` and the model jobs start in parallel once `plan` succeeds (CPU Tests
+  # and Lint already run on every push before `run-ci` is added), avoiding a serial
+  # queue barrier before model testing begins.
+  # 1. `common`: unit-tests and the common kernel-tests, on a GPU node.
   common:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     # The name a model's job has: `test (<model>)`.
     name: test (common)
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
-    timeout-minutes: 1200
-    outputs:
-      infra: ${{ steps.infra.outputs.infra }}
+    # Covers Slurm queue wait + 2h Slurm TIME_LIMIT (healthy common runs take ~3-5 min).
+    timeout-minutes: 180
     env:
       CI_IMAGE: ${{ needs.plan.outputs.image }}
       CI_PR: ${{ needs.plan.outputs.pr }}
       CI_PR_SHA: ${{ needs.plan.outputs.pr_sha }}
       CI_BASE_SHA: ${{ needs.plan.outputs.base_sha }}
       CI_EXTRA: ${{ needs.plan.outputs.extra == 'true' && '1' || '' }}
+      TIME_LIMIT: "02:00:00"
       # The runner host's local disk: a shared home may be slow to write.
       RESULTS: /tmp/sgl-amd-mono-ci/${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -236,26 +258,9 @@ jobs:
           persist-credentials: false
 
       - name: Run on the CI node
-        id: launch
-        # slurm_launch.sh exits non-zero when the cluster job did not run, or with
-        # the job's exit code; the next step tells the two apart
-        continue-on-error: true
         env:
           CI_RESULTS: ${{ env.RESULTS }}/common
         run: bash harness/scripts/ci/slurm_launch.sh common "${{ needs.plan.outputs.common_checks }}"
-
-      - name: Tell a cluster failure from a test failure
-        id: infra
-        env:
-          LAUNCH: ${{ steps.launch.outcome }}
-        run: |
-          # run_model.py stamps result.json "finished" whatever its checks did: no
-          # stamp means the cluster job never got that far
-          finished="$(python3 -c 'import json,sys; print(bool(json.load(open(sys.argv[1])).get("finished")))'             "$RESULTS/common/result.json" 2>/dev/null || echo False)"
-          if [[ "$LAUNCH" != success && "$finished" != True ]]; then
-            echo "infra=true" >> "$GITHUB_OUTPUT"
-            echo "::error::common's cluster job did not run (Slurm, the node, the image), not the PR's tests; the model jobs still run"
-          fi
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -270,7 +275,6 @@ jobs:
         # the job instead of passing through tee's exit status
         shell: bash
         run: |
-          [[ "${{ steps.infra.outputs.infra }}" == true ]] && exit 1
           python3 harness/scripts/ci/report.py --results "$RESULTS" --model common \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -283,20 +287,18 @@ jobs:
         run: rm -rf "$RESULTS/common"
 
   # 2. Each model's job: its checks in order (run_model.py); the first that fails
-  #    stops it.
+  #    stops it. Runs in parallel with `common`.
   test:
-    needs: [plan, common]
-    # Only once common passed (or never ran: a cluster failure), and only when the
-    # PR runs a model (an empty matrix is an error).
+    needs: plan
     if: >-
       !cancelled() && needs.plan.result == 'success'
-      && (needs.common.result == 'success' || needs.common.outputs.infra == 'true')
       && needs.plan.outputs.has_models == 'true'
     name: test (${{ matrix.model }})
     # Two runners on a cluster host that submits Slurm jobs (scripts/ci/runner.sh);
     # each job takes one of the two CI nodes.
     runs-on: [self-hosted, sgl-amd-mono-mi355x]
-    timeout-minutes: 1200
+    # Covers Slurm queue wait on the shared nodes + 6h Slurm TIME_LIMIT (8h with run-ci-extra).
+    timeout-minutes: 600
     strategy:
       fail-fast: false
       matrix:
@@ -307,6 +309,7 @@ jobs:
       CI_PR_SHA: ${{ needs.plan.outputs.pr_sha }}
       CI_BASE_SHA: ${{ needs.plan.outputs.base_sha }}
       CI_EXTRA: ${{ needs.plan.outputs.extra == 'true' && '1' || '' }}
+      TIME_LIMIT: ${{ needs.plan.outputs.extra == 'true' && '08:00:00' || '06:00:00' }}
       # The runner host's local disk: a shared home may be slow to write.
       RESULTS: /tmp/sgl-amd-mono-ci/${{ github.run_id }}-${{ github.run_attempt }}
     steps:
@@ -375,19 +378,12 @@ jobs:
           PR: ${{ needs.plan.outputs.pr }}
           SHA: ${{ needs.plan.outputs.pr_sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          COMMON: ${{ needs.common.result }}
-          COMMON_INFRA: ${{ needs.common.outputs.infra }}
         run: |
           mkdir -p results
           for d in artifacts/mono-ci-*; do [[ -d "$d" ]] && mv "$d" "results/${d#artifacts/mono-ci-}"; done
           rc=0
-          # the jobs an earlier job's failure kept from starting
-          not_run=""
-          if [[ "$COMMON" != success && "$COMMON_INFRA" != true ]]; then
-            not_run="test (common) did not pass"
-          fi
           python3 harness/scripts/ci/report.py --scope artifacts/scope/scope.json --results results \
-            --run-url "$RUN_URL" --out report.md --not-run "$not_run" \
+            --run-url "$RUN_URL" --out report.md \
             > report.log 2>&1 || rc=$?
           # A crash of report.py itself must still end the pending status.
           if [[ ! -s report.md ]]; then
