@@ -36,6 +36,8 @@ in the weekly run, which sweeps every width.
 """
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import importlib
 import importlib.metadata
@@ -45,12 +47,17 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import IO, Self
 
 import requests
 
@@ -90,6 +97,351 @@ IMAGE_BAKED_MONO_SRC = "/sgl-workspace/sgl-amd-mono"
 # The requests server-startup sends.
 STARTUP_REQUESTS = 8
 CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
+
+# Node-local persistent kernel caches (/cache/kernels/<image-slug>-<sha8>/),
+# shared across PRs on the same ROCm image.
+KERNEL_CACHE_MAX_IMAGE_DIRS = 3
+KERNEL_CACHE_MAX_AGE_DAYS = 14
+KERNEL_CACHE_MAX_BYTES = 30 * 1024**3
+KERNEL_CACHE_ACTIVE_GRACE_SECONDS = 24 * 3600
+_TOOLCHAIN_CACHE_KEYS = ("ROCm", "FlyDSL", "triton", "torch", "Python", "AITER")
+_CACHE_SUBDIRS = ("flydsl", "triton", "mono")
+_MONO_NESTED_SUBDIRS = ("hip", "py")
+_UNIT_PARENTS = (
+    ("flydsl",),
+    ("triton",),
+    ("mono",),
+    ("mono", "hip"),
+    ("mono", "py"),
+)
+_SKIP_UNIT_SUFFIXES = (".lock", ".tmp")
+_EVICT_PREFIX = ".evict-"
+_IN_USE_LOCK = ".in_use.lock"
+
+
+@dataclass
+class KernelCache:
+    """Leased persistent kernel cache directories for one job."""
+
+    root: Path
+    flydsl: Path
+    triton: Path
+    mono: Path
+    _lease_fd: IO[str] | None = None
+
+    def close(self) -> None:
+        if self._lease_fd is not None:
+            self._lease_fd.close()
+            self._lease_fd = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+def _kernel_cache_key(image: str, toolchain: dict[str, str] | None = None) -> str:
+    """Stable directory name for an image and its compiler/runtime toolchain."""
+    tag = image.rsplit("/", 1)[-1] if image else "default"
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", tag)[:48].strip(".-") or "default"
+    parts = [image, *((toolchain or {}).get(k, "") for k in _TOOLCHAIN_CACHE_KEYS)]
+    digest = hashlib.sha256("\0".join(parts).encode()).hexdigest()[:8]
+    return f"{slug}-{digest}"
+
+
+def _real_subdir(base: Path, *parts: str) -> Path | None:
+    """Descend ``parts`` under ``base`` verifying every component is a real directory
+    (never following symlinks at any ancestor)."""
+    cur = base
+    for part in parts:
+        cur = cur / part
+        try:
+            st = cur.lstat()
+        except OSError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+    return cur
+
+
+def _iter_dir_safe(path: Path) -> list[Path]:
+    try:
+        return list(path.iterdir())
+    except OSError:
+        return []
+
+
+def _dir_last_used(path: Path) -> float:
+    for candidate in (path / ".last_used", path):
+        try:
+            return candidate.lstat().st_mtime
+        except OSError:
+            continue
+    return 0.0
+
+
+def _is_dir_in_use(image_dir: Path) -> bool:
+    """Whether any live job currently holds a shared lease on ``image_dir``."""
+    lock_path = image_dir / _IN_USE_LOCK
+    try:
+        st = lock_path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode):
+        return True
+    try:
+        with open(lock_path, "a+") as fd:
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
+    except OSError:
+        return True
+
+
+def _entry_stats(path: Path) -> tuple[int, float]:
+    """(total bytes, newest mtime) of a file, symlink, or directory tree without
+    following symlinks."""
+    try:
+        st = path.lstat()
+    except OSError:
+        return 0, 0.0
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_size, st.st_mtime
+    total, newest = 0, st.st_mtime
+    stack: list[str | Path] = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    newest = max(newest, est.st_mtime)
+                    if stat.S_ISDIR(est.st_mode):
+                        stack.append(entry.path)
+                    else:
+                        total += est.st_size
+        except OSError:
+            continue
+    return total, newest
+
+
+def _evict_entry(path: Path) -> bool:
+    """Atomically detach and remove a cache unit (file, symlink, or whole directory).
+
+    For directories, only deletes after ``os.replace`` detaches the directory into a
+    unique sibling ``.evict-*`` path so concurrent readers never observe a partial
+    tree. Returns whether eviction detached the entry.
+    """
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        try:
+            path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    trash = path.parent / f"{_EVICT_PREFIX}{os.getpid()}-{time.time_ns()}-{path.name}"
+    try:
+        os.replace(path, trash)
+    except OSError:
+        return False
+    shutil.rmtree(trash, ignore_errors=True)
+    return True
+
+
+def _clean_evict_orphans(kernels_root: Path) -> None:
+    """Remove leftover ``.evict-*`` entries from a previously killed pruner without
+    traversing any symlinked ancestor."""
+    parents = [kernels_root]
+    for child in _iter_dir_safe(kernels_root):
+        if child.name.startswith("."):
+            continue
+        image_dir = _real_subdir(kernels_root, child.name)
+        if image_dir is None:
+            continue
+        for parts in _UNIT_PARENTS:
+            sub = _real_subdir(image_dir, *parts)
+            if sub is not None:
+                parents.append(sub)
+    for parent in parents:
+        for child in _iter_dir_safe(parent):
+            if not child.name.startswith(_EVICT_PREFIX):
+                continue
+            try:
+                st = child.lstat()
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _cache_units(image_dir: Path) -> list[Path]:
+    """Atomic evictable cache entries under one image cache directory.
+
+    FlyDSL, Triton, and ``common/hip_ext.py`` store each compiled kernel as a
+    multi-file directory, so size-cap eviction removes whole entry directories
+    rather than individual files inside them, leaving ``*.lock`` / ``*.tmp`` alone.
+    """
+    units: list[Path] = []
+    for parts in _UNIT_PARENTS:
+        parent = _real_subdir(image_dir, *parts)
+        if parent is None:
+            continue
+        for child in _iter_dir_safe(parent):
+            if child.name.startswith(".") or child.name.endswith(_SKIP_UNIT_SUFFIXES):
+                continue
+            if (
+                parts == ("mono",)
+                and child.name in _MONO_NESTED_SUBDIRS
+                and _real_subdir(parent, child.name) is not None
+            ):
+                continue
+            units.append(child)
+    return units
+
+
+def _prune_kernel_cache(
+    kernels_root: Path,
+    active_key: str,
+    *,
+    now: float,
+    max_image_dirs: int,
+    max_age_days: int,
+    max_bytes: int,
+    active_grace_seconds: float,
+) -> None:
+    """Prune stale image dirs and old cache units while caller holds exclusive
+    ``.prune.lock`` (and before caller acquires its own ``.in_use.lock``)."""
+    _clean_evict_orphans(kernels_root)
+    dated: list[tuple[Path, float, bool]] = []
+    for child in _iter_dir_safe(kernels_root):
+        if child.name.startswith("."):
+            continue
+        d = _real_subdir(kernels_root, child.name)
+        if d is None:
+            continue
+        dated.append((d, _dir_last_used(d), _is_dir_in_use(d)))
+    dated.sort(key=lambda item: (item[0].name == active_key, item[1]), reverse=True)
+
+    age_cutoff = now - max_age_days * 86400
+    grace_cutoff = now - active_grace_seconds
+    survivors: list[tuple[Path, bool]] = []
+    for idx, (d, last_used, in_use) in enumerate(dated):
+        protected = d.name == active_key or in_use or last_used >= grace_cutoff
+        if not protected and (idx >= max_image_dirs or last_used < age_cutoff):
+            if not _evict_entry(d):
+                survivors.append((d, in_use))
+        else:
+            survivors.append((d, in_use))
+
+    total = sum(_entry_stats(d)[0] for d, _ in survivors)
+    if total <= max_bytes:
+        return
+
+    evictable: list[tuple[bool, float, int, Path]] = []
+    for d, in_use in survivors:
+        # Never touch units inside an image dir leased by a live job.
+        if in_use:
+            continue
+        is_active = d.name == active_key
+        for unit in _cache_units(d):
+            size, mtime = _entry_stats(unit)
+            if size > 0 and mtime < grace_cutoff:
+                evictable.append((is_active, mtime, size, unit))
+    # Drain old units from inactive image dirs before touching the active dir.
+    evictable.sort(key=lambda item: (item[0], item[1]))
+    for _, _, size, unit in evictable:
+        if total <= max_bytes:
+            break
+        if _evict_entry(unit):
+            total -= size
+
+
+def setup_kernel_cache(
+    cache_root: Path,
+    image: str,
+    *,
+    toolchain: dict[str, str] | None = None,
+    max_image_dirs: int = KERNEL_CACHE_MAX_IMAGE_DIRS,
+    max_age_days: int = KERNEL_CACHE_MAX_AGE_DAYS,
+    max_bytes: int = KERNEL_CACHE_MAX_BYTES,
+    active_grace_seconds: float = KERNEL_CACHE_ACTIVE_GRACE_SECONDS,
+    now: float | None = None,
+    log: Callable[[str], None] | None = None,
+) -> KernelCache:
+    """Create and lease image-scoped persistent kernel cache directories under
+    ``<cache_root>/kernels/<image>-<sha8>/{flydsl,triton,mono}`` and run
+    best-effort pruning coordinated by ``.prune.lock`` and per-image
+    ``.in_use.lock`` leases."""
+    kernels_root = Path(cache_root) / "kernels"
+    kernels_root.mkdir(parents=True, exist_ok=True)
+    key = _kernel_cache_key(image, toolchain)
+    image_dir = kernels_root / key
+    caches = {name: image_dir / name for name in _CACHE_SUBDIRS}
+
+    # Strict lock order across all jobs: .prune.lock -> <image>/.in_use.lock.
+    with open(kernels_root / ".prune.lock", "a+") as prune_fd:
+        try:
+            fcntl.flock(prune_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            can_prune = True
+        except BlockingIOError:
+            # Another job is pruning or setting up; wait for shared access so our
+            # new dir and lease cannot race with an in-progress directory eviction.
+            fcntl.flock(prune_fd.fileno(), fcntl.LOCK_SH)
+            can_prune = False
+
+        for path in caches.values():
+            path.mkdir(parents=True, exist_ok=True)
+        marker = image_dir / ".last_used"
+        marker.touch(exist_ok=True)
+        ts = time.time() if now is None else now
+        if now is not None:
+            os.utime(marker, (ts, ts))
+
+        if can_prune:
+            try:
+                _prune_kernel_cache(
+                    kernels_root,
+                    key,
+                    now=ts,
+                    max_image_dirs=max_image_dirs,
+                    max_age_days=max_age_days,
+                    max_bytes=max_bytes,
+                    active_grace_seconds=active_grace_seconds,
+                )
+            except OSError as e:
+                if log is not None:
+                    log(f"kernel cache prune skipped: {type(e).__name__}: {e}")
+
+        lease_fd = open(image_dir / _IN_USE_LOCK, "a+")
+        try:
+            fcntl.flock(lease_fd.fileno(), fcntl.LOCK_SH)
+        except BaseException:
+            lease_fd.close()
+            raise
+
+    return KernelCache(
+        root=image_dir,
+        flydsl=caches["flydsl"],
+        triton=caches["triton"],
+        mono=caches["mono"],
+        _lease_fd=lease_fd,
+    )
 
 
 def per_question(run_dir):
@@ -347,6 +699,7 @@ class Run:
         }
         self.installed = None  # the checkout install() last installed
         self.install_failed = {}  # checkout -> why its install failed
+        self.mono_cache_dir: Path | None = None
         self._unit_workers_cached: int | None = None
         for k, v in self.m.get("paths", {}).items():
             os.environ[k] = f"/hf-models/ready/{v}"  # slurm_job.sh downloaded it
@@ -394,10 +747,15 @@ class Run:
         return rc
 
     def install(self, src):
-        """Make ``src`` the installed sgl-amd-mono, with its own kernel cache. A
+        """Make ``src`` the installed sgl-amd-mono, pointing ``common/hip_ext.py``
+        at the persistent content-addressed kernel cache (or ``/tmp`` fallback). A
         no-op when ``src`` is already installed."""
         side = Path(src).name
-        os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = f"/tmp/sgl-amd-mono-cache-{side}"
+        os.environ["SGLANG_AMD_MONO_CACHE_DIR"] = (
+            str(self.mono_cache_dir)
+            if self.mono_cache_dir is not None
+            else f"/tmp/sgl-amd-mono-cache-{side}"
+        )
         if self.installed == str(src):
             return
         if str(src) in self.install_failed:  # the same pip run would fail again
@@ -855,37 +1213,53 @@ class Run:
         self.log("Env:")
         for name, value in self.result["versions"].items():
             self.log(f"  {name}: {value}")
-        self.save()
-        # why the model's server cannot run here, or None
-        why = self.model_ready() if self.key != "common" else None
-        if a.mode != "weekly":
-            # the weekly run sweeps every width
-            os.environ["MONO_CI_QUICK_KERNELS"] = "1"
-        res = self.result["checks"]
-        failed = None
-        for name in self.checks:
-            if failed:
-                res[name] = {"state": NOT_RUN, "detail": f"`{failed}` failed"}
-                continue
-            t0 = time.time()
-            try:
-                state, detail = getattr(self, name.replace("-", "_"))(why)
-            except Exception as e:  # an install that failed, a step that raised
-                state, detail = FAIL, f"`{type(e).__name__}: {e}`"
-            res[name] = {
-                "state": state,
-                "detail": detail,
-                "seconds": round(time.time() - t0),
-            }
-            self.log(f"check {name}: {state}: {detail}")
+        kernel_cache: KernelCache | None = None
+        try:
+            kernel_cache = setup_kernel_cache(
+                Path(a.cache),
+                self.result["image"],
+                toolchain=self.result["versions"],
+                log=self.log,
+            )
+        except OSError as e:
+            self.log(f"persistent kernel cache disabled: {type(e).__name__}: {e}")
+        with kernel_cache or contextlib.nullcontext():
+            if kernel_cache is not None:
+                os.environ["FLYDSL_RUNTIME_CACHE_DIR"] = str(kernel_cache.flydsl)
+                os.environ["TRITON_CACHE_DIR"] = str(kernel_cache.triton)
+                self.mono_cache_dir = kernel_cache.mono
+                self.log(f"kernel cache: {kernel_cache.root}")
             self.save()
-            # A PR test stops at its first failed check: a PR whose server does not
-            # start fails in minutes, not after its kernel tests and the base side.
-            # The nightly and weekly run every check.
-            if state == FAIL and a.mode == "pr":
-                failed = name
-        self.image_baked_fixed_on_main()
-        self.save()
+            # why the model's server cannot run here, or None
+            why = self.model_ready() if self.key != "common" else None
+            if a.mode != "weekly":
+                # the weekly run sweeps every width
+                os.environ["MONO_CI_QUICK_KERNELS"] = "1"
+            res = self.result["checks"]
+            failed = None
+            for name in self.checks:
+                if failed:
+                    res[name] = {"state": NOT_RUN, "detail": f"`{failed}` failed"}
+                    continue
+                t0 = time.time()
+                try:
+                    state, detail = getattr(self, name.replace("-", "_"))(why)
+                except Exception as e:  # an install that failed, a step that raised
+                    state, detail = FAIL, f"`{type(e).__name__}: {e}`"
+                res[name] = {
+                    "state": state,
+                    "detail": detail,
+                    "seconds": round(time.time() - t0),
+                }
+                self.log(f"check {name}: {state}: {detail}")
+                self.save()
+                # A PR test stops at its first failed check: a PR whose server does not
+                # start fails in minutes, not after its kernel tests and the base side.
+                # The nightly and weekly run every check.
+                if state == FAIL and a.mode == "pr":
+                    failed = name
+            self.image_baked_fixed_on_main()
+            self.save()
 
     def image_baked_fixed_on_main(self):
         """The image's sgl-amd-mono is an older commit: a unit test that fails there
@@ -1200,7 +1574,7 @@ def main():
     ap.add_argument(
         "--cache",
         required=True,
-        help="persistent: pip, datasets, the monokernel-off reference",
+        help="persistent: pip, datasets, kernel caches, the monokernel-off reference",
     )
     ap.add_argument(
         "--checks",
