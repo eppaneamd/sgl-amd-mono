@@ -10,6 +10,15 @@ GLM-5.4 is not in SGLang's main yet. This package is tested on SGLang's ROCm ima
 (`lmsysorg/sglang-rocm:glm-5.4`). Upstream it needs sgl-project/sglang#60922 and the two-bank attention on ROCm, which
 is in the draft sgl-project/sglang#63022.
 
+That image has FlyDSL 0.5.0, and this package needs 0.6.0 or newer (`common/precompile.py`). Install it before the server
+starts:
+
+```bash
+PIP_CONSTRAINT= pip install --no-deps flydsl==0.6.0
+```
+
+pip then warns that the image's AITER asks for 0.5.0.
+
 ## Checkpoint
 
 `OneNexus/GLM-5.4-MXFP4`, whose routed experts are MXFP4 and whose other matrices are bf16. The spec refuses the MXFP8
