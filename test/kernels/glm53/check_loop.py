@@ -325,6 +325,7 @@ def main() -> int:
     ap.add_argument("--deadline", type=float, default=60.0)
     ap.add_argument("--mxfp4", action="store_true")
     ap.add_argument("--native-fp4", action="store_true")
+    ap.add_argument("--mxfp8", action="store_true")
     args = ap.parse_args()
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))

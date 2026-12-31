@@ -59,7 +59,7 @@ from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.epoch import spin_until
-from sgl_amd_mono.common.mx import FP4, e8m0_even, e8m0_roundup, fp4x2, scale_index
+from sgl_amd_mono.common.mx import FP4, FP8, e8m0_even, e8m0_roundup, fp4x2, scale_index
 from sgl_amd_mono.common.ops import (
     ballot,
     bpermute_i32,
@@ -234,6 +234,7 @@ def build_glm5_monokernel(
     scale: float = SOFTMAX_SCALE,
     uv_scale_rows: int = 128,
     native_fp4_mfma: bool = False,
+    native_fp8: bool = False,
     act_fp4: bool = False,
     timeline: bool = False,
     index_paged: bool = False,
@@ -328,6 +329,10 @@ def build_glm5_monokernel(
     row's angles do not follow from ``positions``, its place in the sequence, which
     still counts its keys.
 
+    ``native_fp8=True`` (with ``native_fp4_mfma``): the experts are MXFP8 as SGLang keeps
+    them for AITER: E4M3 with an E8M0 a 32 values, w13's 16-row groups gate and up in turn
+    (``shuffle_weight_a16w4``, ``shuffle_scale_a16w4``).
+
     ``shared_terms=2`` (``native_fp4_mfma``): the shared expert's weights are the sum of
     experts 256 and 257, the second the MXFP4 of what the first leaves of them. Their
     products add up before the activation and, in the down projection, before the
@@ -399,6 +404,12 @@ def build_glm5_monokernel(
         shared_terms == 2 and native_fp4_mfma and S > 1 and not dense_experts
     )
     assert not native_fp4_mfma or atom_experts
+    assert not native_fp8 or (native_fp4_mfma and not dense_experts), (
+        "MXFP8 experts take the native form's MXFP8 rows"
+    )
+    # an expert weight's values a byte; the words of a native one's 16 rows x 64 k
+    W_PACK = 2 if expert_mxfp4 and not native_fp8 else 1
+    W_CHUNK = 256 // W_PACK
     assert not act_fp4 or (expert_mxfp4 and not atom_experts and not native_fp4_mfma)
     assert not act_fp4 or S >= 2, (
         "MXFP4 activations run the eight-intermediate up/gate tiles"
@@ -1562,11 +1573,28 @@ def build_glm5_monokernel(
                 for v, (_, wv, _, _) in zip(values, units)
             ]
 
+        def native_weights(load, at):
+            """A lane's weight bytes of a 128-k step of a 16-row group, from word ``at``
+            on: 16 of MXFP4, or 16 of each 64-k half of MXFP8."""
+            halves = [
+                at + half * W_CHUNK if half else at
+                for half in range(2 if native_fp8 else 1)
+            ]
+            return [fx.Vector(load(word)) for word in halves]
+
         def mfma_mxfp4_mxfp8(raw, weight_scale, x, x_scale, c):
-            """``c`` plus an MXFP4 x MXFP8 MFMA, each side scaled by its E8M0."""
+            """``c`` plus an MXFP4 (or MXFP8) x MXFP8 MFMA, each side scaled by its
+            E8M0."""
+            if const_expr(native_fp8):
+                fmt = FP8
+                raw = fx.Vector.from_elements(
+                    [half[e] for half in raw for e in range(4)], fx.Int32
+                )
+            else:
+                fmt, (raw,) = FP4, raw
             return fx.Vector(
                 rocdl.mfma_scale_f32_16x16x128_f8f6f4(
-                    T.vec(4, T.f32), [raw, x, c, FP4, 0, 0, weight_scale, 0, x_scale]
+                    T.vec(4, T.f32), [raw, x, c, fmt, 0, 0, weight_scale, 0, x_scale]
                 )
             )
 
@@ -1620,15 +1648,12 @@ def build_glm5_monokernel(
         def unit_native_mxfp4(
             w_rsrc, s_rsrc, rg, kc, K, b_word, b_scale_word, coef=None, ln=None
         ):
-            """Issue ATOM's 16-byte/lane W4 tile directly on the scaled MFMA."""
+            """Issue ATOM's 16-byte/lane W4 tile, or AITER's MXFP8 one, directly on the
+            scaled MFMA."""
             ln = lane if ln is None else ln
-            raw = fx.Vector(
-                bo.buffer_load(
-                    w_rsrc,
-                    (rg * (K // 64) + kc * 2) * 128 + ln * 4,
-                    vec_width=4,
-                    dtype=T.i32,
-                )
+            raw = native_weights(
+                lambda word: bo.buffer_load(w_rsrc, word, vec_width=4, dtype=T.i32),
+                (rg * (K // 64) + kc * 2) * W_CHUNK + ln * 4,
             )
             scale = fx.Int32(
                 bo.buffer_load(
@@ -6559,7 +6584,7 @@ def build_glm5_monokernel(
         UG_NKC = HIDDEN // 64
         UG_CM = CM_NT if S != 4 or EARLY_ISSUE else 0
         UG_CPW = UG_NKC // (WAVES // 2)
-        UG_W_BYTES = 2 * expert_inter * HIDDEN // (2 if expert_mxfp4 else 1)
+        UG_W_BYTES = 2 * expert_inter * HIDDEN // W_PACK
         UG_S_BYTES = (
             2 * expert_inter * (HIDDEN // 32)
             if expert_mxfp4
@@ -6570,6 +6595,13 @@ def build_glm5_monokernel(
         UG8 = 8
         UG8_UNITS = (HIDDEN // 128) // WAVES
 
+        def ug8_group(c):
+            """This lane's 16-row group of w13 for intermediates c * 8: the gate's in MFMA
+            rows 0 .. 7, the up's in 8 .. 15. AITER's MXFP8 layout takes them in turn."""
+            if const_expr(native_fp8):
+                return c // 2 * 2 + (lane % 16) // 8
+            return ((lane % 16) // 8) * (expert_inter // 16) + c // 2
+
         def ug8_tile(u):
             """(c, slot, w_rg, w_ln, s_rg) of up/gate tile u: intermediates c * 8 of
             routed slot u // (inter / 8), slot 8 for the first inter / 8 tiles,
@@ -6579,7 +6611,7 @@ def build_glm5_monokernel(
                 c = (c // 32 * 8 + c % 8) * 4 + c // 8 % 4
             has_sh = u < expert_inter // UG8
             slot = has_sh.select(fx.Int32(MOE_SLOTS - 1), u // (expert_inter // UG8))
-            w_rg = ((lane % 16) // 8) * (expert_inter // 16) + c // 2
+            w_rg = ug8_group(c)
             w_ln = (lane & -16) | ((c % 2) * 8 + lane % 8)
             s_rg = (lane // 32) * (expert_inter // 16) + c // 2
             return c, slot, w_rg, w_ln, s_rg
@@ -6589,7 +6621,7 @@ def build_glm5_monokernel(
             _, _, w_rg, w_ln, _ = ug8_tile(fx.Int32(start("ug")))
             unit0 = wave * UG8_UNITS
             none = fx.Int32(-(2**28))  # words: past the descriptor's end
-            w_at = (w_rg * (HIDDEN // 64) + unit0 * 2) * 128 + w_ln * 4
+            w_at = (w_rg * (HIDDEN // 64) + unit0 * 2) * W_CHUNK + w_ln * 4
             w_at = live.select(w_at, none)
             s_at = atom_mxfp4_scale_index(
                 w_rg * 16 + w_ln % 16, unit0 * 4 + w_ln // 16, HIDDEN // 32
@@ -6602,10 +6634,11 @@ def build_glm5_monokernel(
             assert UG8_UNITS % 2 == 0  # unit0 is even: the scales' steps are constant
             units = []
             for cc in range_constexpr(UG8_UNITS):
-                raw = fx.Vector(
-                    bo.buffer_load(
-                        rw, w_at + cc * 256, vec_width=4, dtype=T.i32, soffset_bytes=w_e
-                    )
+                raw = native_weights(
+                    lambda word: bo.buffer_load(
+                        rw, word, vec_width=4, dtype=T.i32, soffset_bytes=w_e
+                    ),
+                    w_at + cc * (2 * W_CHUNK),
                 )
                 scale = fx.Int32(
                     bo.buffer_load(
@@ -7175,9 +7208,7 @@ def build_glm5_monokernel(
                     (ld_bf16(r_gp, k), ld_bf16(r_gp, k + 1)) for k in ks_
                 ]  # issued ahead of the wait
                 bs = load_bias()
-                w_rg = ((lane % 16) // 8) * (
-                    expert_inter // 16
-                ) + c // 2  # MFMA rows 0-7 gate, 8-15 up
+                w_rg = ug8_group(c)
                 w_ln = (lane & -16) | ((c % 2) * 8 + lane % 8)
                 s_rg = (lane // 32) * (
                     expert_inter // 16
@@ -8269,7 +8300,7 @@ def build_glm5_monokernel(
         DN_BATCH = down_ahead or down_prefetch_batch(S, native_fp4_mfma)
         DN_SHARED = TP2_WIDE_A4W4 and not dense_experts
         DN_ROUTE_SLOTS = TOP_K if DN_SHARED else MOE_SLOTS
-        DN_W_BYTES = HIDDEN * expert_inter // (2 if expert_mxfp4 else 1)
+        DN_W_BYTES = HIDDEN * expert_inter // W_PACK
         DN_S_BYTES = (
             HIDDEN * (expert_inter // 32)
             if expert_mxfp4
@@ -8667,7 +8698,9 @@ def build_glm5_monokernel(
                 scalar offset. Issues batch b + 1 before computing batch b."""
                 h, col = wave % DN_WPR, lane % 16
                 n = n_sel()
-                w_at = ((dn_rg + gu) * (expert_inter // 64) + h * 2) * 128 + dn_ln * 4
+                w_at = (
+                    (dn_rg + gu) * (expert_inter // 64) + h * 2
+                ) * W_CHUNK + dn_ln * 4
                 s_at = atom_mxfp4_scale_index(
                     (dn_rg + gu) * 16 + dn_ln % 16,
                     h * 4 + dn_ln // 16,
@@ -8684,13 +8717,17 @@ def build_glm5_monokernel(
                 n_groups = _uniform(lds_ld(jobs, 0))
 
                 def weights(e):
-                    raw = bo.buffer_load(
-                        rw, w_at, vec_width=4, dtype=T.i32, soffset_bytes=e * DN_W_BYTES
+                    at = e * DN_W_BYTES
+                    raw = native_weights(
+                        lambda word: bo.buffer_load(
+                            rw, word, vec_width=4, dtype=T.i32, soffset_bytes=at
+                        ),
+                        w_at,
                     )
                     scale = bo.buffer_load(
                         rs, s_at, vec_width=1, dtype=T.i8, soffset_bytes=e * DN_S_BYTES
                     )
-                    return fx.Vector(raw), fx.Int32(scale)
+                    return raw, fx.Int32(scale)
 
                 def issue(b):
                     """Groups b .. of a batch: each one's lane's slot and weights, two

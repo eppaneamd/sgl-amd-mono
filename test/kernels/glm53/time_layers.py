@@ -59,7 +59,7 @@ def _model(args, rows: int, rank: int, tp: int, group, device):
         return cn.Draft(kind, rows, None, rank, tp, group, device, args, rows=at), 1
     kinds = cl.kinds_of(args.kind, LAUNCHES.get(args.kind, args.layers))
     if args.kind == "looped":
-        cl.as_glm54(args, rows)
+        cl.as_glm54(args, rows, tp)
     # the spec's builds: a failed wait stops the launch
     head = args.kind in ("full", "head")
     model = cl.Model(
@@ -106,10 +106,11 @@ def _time(args, rows: int, rank: int, tp: int, group, device) -> None:
     median = statistics.median(per_launch)
     medians = [None] * tp
     dist.all_gather_object(medians, (median, clean), group=group)
+    mxfp8 = "mxfp8" if getattr(args, "mxfp8", False) else "fp8"
     if rank == 0:
         print(
             f"TIME kind={args.kind} rows={rows} tp={tp} launches={launches} "
-            f"pos={args.pos} kv={args.kv} experts={'mxfp4' if args.mxfp4 else 'fp8'} "
+            f"pos={args.pos} kv={args.kv} experts={'mxfp4' if args.mxfp4 else mxfp8} "
             f"us_per_launch median={median:.2f} "
             f"min={min(per_launch):.2f} max={max(per_launch):.2f} "
             f"slowest_rank_median={max(m for m, _ in medians):.2f} "

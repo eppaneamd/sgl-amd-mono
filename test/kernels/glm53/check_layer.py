@@ -107,6 +107,21 @@ def _mxfp4(g, e: int, rows: int, k: int, code: int, device):
     return w, s, ws, ss
 
 
+def _mxfp8(g, e: int, rows: int, k: int, code: int, device, gate_up: bool):
+    """Random MXFP8 experts [e, rows, k]: E4M3 values and E8M0 codes near ``code`` a 32
+    values; returned raw and as SGLang holds an MXFP8 MoE for AITER (``gate_up``: w13,
+    whose 16-row groups are the gate's and the up's in turn)."""
+    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+    from aiter.utility.fp4_utils import e8m0_shuffle
+
+    w = _fp8(g, (e, rows, k), device)
+    s = code + torch.randint(-1, 2, (e, rows, k // 32), generator=g, device=device)
+    s = s.to(torch.uint8)
+    flat = s.view(e * rows, -1)
+    ss = shuffle_scale_a16w4(flat, e, True) if gate_up else e8m0_shuffle(flat)
+    return w, s, shuffle_weight_a16w4(w, 16, gate_up), ss
+
+
 def model_kinds(n: int) -> list:
     """The kinds of the first n MoE layers (from layer 3): SGLang runs the indexer on
     layer i unless max(i - 2, 0) % 4."""
@@ -126,14 +141,15 @@ def kinds_of(kind: str, n: int) -> list:
     return [] if kind == "head" else [kind] * n
 
 
-def as_glm54(args, width: int, dense: bool = False) -> None:
+def as_glm54(args, width: int, tp: int, dense: bool = False) -> None:
     """The builds GLM-5.4's spec serves ``width`` rows with, as ``Model`` takes them: the
-    MoE's (MXFP4) or, with ``dense``, the dense layers' (block FP8)."""
+    MoE's (MXFP4 at TP4, MXFP8 at TP8) or, with ``dense``, the dense layers' (block FP8)."""
     from sgl_amd_mono.glm54 import spec
 
-    args.mxfp4 = args.native_fp4 = not dense
-    options = {"lean": True} if dense else spec.moe_options(width)
-    args.shared_terms = spec.SHARED_TERMS
+    args.mxfp8 = not dense and tp == spec.TP_OF["mxfp8"]
+    args.mxfp4 = args.native_fp4 = not dense and not args.mxfp8
+    options = {"lean": True} if dense else spec.moe_options(width, tp)
+    args.shared_terms = 1 if args.mxfp8 else spec.SHARED_TERMS
     args.build = {"rope_rows": True, **options}
 
 
@@ -169,7 +185,15 @@ def head_weights(rank: int, tp: int, device):
 
 
 def layer_weights(
-    layer: int, rank: int, tp: int, device, kind: str, mxfp4=False, raw=True, terms=1
+    layer: int,
+    rank: int,
+    tp: int,
+    device,
+    kind: str,
+    mxfp4=False,
+    raw=True,
+    terms=1,
+    mxfp8=False,
 ):
     """Layer ``layer``'s random tensors as this rank's shard (every rank draws the
     same): block-FP8 projections and experts read in place, W_UK / W_UV, the router
@@ -180,7 +204,8 @@ def layer_weights(
     raw tensors in ``keep[-4:]``. ``raw=False`` drops the experts' raw tensors (the
     references only ``check_mxfp4.py`` reads): kept, the 75 MoE layers' experts are
     held twice and do not fit a GPU at TP2. ``terms``: the shared expert's tensors
-    (``Glm53Build.shared_terms``)."""
+    (``Glm53Build.shared_terms``). ``mxfp8``: the experts MXFP8, their raw tensors kept
+    alike."""
     from sgl_amd_mono.glm53.gfx950.packing import pack_bf16, pack_fp8
     from sgl_amd_mono.glm53.gfx950.runner import Glm53Weights
 
@@ -246,6 +271,14 @@ def layer_weights(
         raw_dn, raw_sdn, w_dn, s_dn = _mxfp4(g4, E, HIDDEN, inter, 121, device)
         if raw:
             keep = (*keep, raw_ug, raw_sug, raw_dn, raw_sdn)
+    elif mxfp8:
+        g8 = _gen(1000 * layer + 17 + rank, device)
+        raw_ug, raw_sug, w_ug, s_ug = _mxfp8(
+            g8, E, 2 * inter, HIDDEN, 121, device, True
+        )
+        raw_dn, raw_sdn, w_dn, s_dn = _mxfp8(g8, E, HIDDEN, inter, 122, device, False)
+        if raw:
+            keep = (*keep, raw_ug, raw_sug, raw_dn, raw_sdn)
     return Glm53Weights(
         g_in=_norm(g, HIDDEN, device),
         g_q=_norm(g, Q_LORA, device),
@@ -276,6 +309,7 @@ def layer_weights(
         keep=keep,
         dense=dense,
         mxfp4=mxfp4,
+        mxfp8=mxfp8 and not dense,
     )
 
 
@@ -471,10 +505,11 @@ class Model:
             self.pages = self.caches = self.cos = self.sin = None
             self.step_tables = self.topk0 = self.loop_tables = None
         mxfp4 = getattr(args, "mxfp4", False)
+        mxfp8 = getattr(args, "mxfp8", False)
         terms = getattr(args, "shared_terms", 1)
         self.weights = (
             [
-                layer_weights(first + i, rank, tp, device, k, mxfp4, raw, terms)
+                layer_weights(first + i, rank, tp, device, k, mxfp4, raw, terms, mxfp8)
                 for i, k in enumerate(kinds)
             ]
             if weights is None
@@ -503,6 +538,7 @@ class Model:
                     native_fp4=w.mxfp4
                     and not w.dense
                     and getattr(args, "native_fp4", False),
+                    mxfp8=w.mxfp8,
                     window=WINDOW if kind == "loop" else 0,
                     shared_terms=1 if w.dense else terms,
                     **getattr(args, "build", {}),
@@ -1099,6 +1135,9 @@ def main() -> int:
     ap.add_argument(
         "--native-fp4", action="store_true", help="MXFP8 x MXFP4 MFMA (with --mxfp4)"
     )
+    ap.add_argument(
+        "--mxfp8", action="store_true", help="MXFP8 experts (dense MLP: block FP8)"
+    )
     args = ap.parse_args()
     kinds = args.kind.split(",")
     kvs = args.kv.split(",")
@@ -1130,7 +1169,7 @@ def main() -> int:
             head = kind in ("full", "head")
             for W in widths:
                 if glm54:
-                    as_glm54(args, W, dense=kind in ("dense", "embed"))
+                    as_glm54(args, W, tp, dense=kind in ("dense", "embed"))
                 shared_w = shared_hw = shared_rt = None
                 dense_w = dense_rt = None
                 try:

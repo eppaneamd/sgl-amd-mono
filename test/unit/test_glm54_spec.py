@@ -44,7 +44,17 @@ QUANT = {
         "input_tensors": {**MXFP4, "is_dynamic": True},
     },
 }
+# zai-org/GLM-5.4's
+MXFP8 = {
+    "quant_method": "mxfp8",
+    "fmt": "e4m3",
+    "scale_fmt": "ue8m0",
+    "weight_block_size": [1, 32],
+    "activation_scheme": "dynamic",
+}
+DENSE_AS_BLOCK_FP8 = "SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE"
 CFG = dict(
+    tp_size=4,
     page_size=None,
     enable_unified_memory=False,
     speculative_algorithm="EAGLE",
@@ -88,6 +98,20 @@ def test_the_checkpoint_s_config_is_served():
     assert _reasons({"speculative_algorithm": None}) == []
 
 
+def test_the_mxfp8_checkpoint_is_served_at_tp8(monkeypatch):
+    monkeypatch.setenv(DENSE_AS_BLOCK_FP8, "1")
+    assert _reasons({"tp_size": 8}, quant=MXFP8) == []
+    (why,) = _reasons({"tp_size": 4}, quant=MXFP8)
+    assert "MXFP8 checkpoint needs --tp-size 8" in why
+    (why,) = _reasons({"tp_size": 8})
+    assert "MXFP4 checkpoint needs --tp-size 4" in why
+    (why,) = _reasons({"tp_size": 8}, quant={**MXFP8, "fmt": "e5m2"})
+    assert "in E4M3, got 'e5m2'" in why
+    monkeypatch.setenv(DENSE_AS_BLOCK_FP8, "0")
+    (why,) = _reasons({"tp_size": 8}, quant=MXFP8)
+    assert f"{DENSE_AS_BLOCK_FP8}=1" in why
+
+
 @pytest.mark.parametrize(
     ("change", "named"),
     [
@@ -95,8 +119,8 @@ def test_the_checkpoint_s_config_is_served():
         (dict(text={"loop_swa_window": 256}), "loop_swa_window = 128, got 256"),
         (dict(text={"hidden_size": 4096}), "hidden_size"),
         (dict(text={"rope_parameters": {"rope_type": "yarn"}}), "RoPE 'yarn'"),
-        (dict(quant={"quant_method": "fp8"}), "needs the MXFP4 checkpoint, got 'fp8'"),
-        (dict(quant={}), "needs the MXFP4 checkpoint, got None"),
+        (dict(quant={"quant_method": "fp8"}), "MXFP8 checkpoint, got 'fp8'"),
+        (dict(quant={}), "MXFP8 checkpoint, got None"),
         (dict(quant={"quant_method": "quark"}), "needs the MXFP4 checkpoint"),
         (dict(cfg={"page_size": 1}), "--page-size 1"),
         (dict(cfg={"enable_unified_memory": True}), "--enable-unified-memory"),
@@ -113,13 +137,52 @@ def test_a_mismatch_is_named(change, named):
 def test_every_width_has_a_build():
     from sgl_amd_mono.glm53.gfx950.runner import Glm53Build
 
-    assert set(glm54.TUNED_MOE) == set(glm54.WIDTHS)
-    assert [glm53._width(r, glm54.WIDTHS) for r in glm54.ROWS] == (
-        [2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12]
-    )
+    assert set(glm54.TUNED_MOE) == set(glm54.TP_SIZES)
     fields = set(Glm53Build.__struct_fields__)
-    for options in glm54.TUNED_MOE.values():
-        assert set(options) <= fields
+    for tp, last in ((4, 12), (8, 16)):
+        # a TP size's widths are the leading ones, as the draft's routing needs
+        assert glm54.tp_widths(tp) == tuple(w for w in glm54.WIDTHS if w <= last)
+        for options in glm54.TUNED_MOE[tp].values():
+            assert set(options) <= fields
+    assert [glm53._width(r, glm54.WIDTHS) for r in glm54.ROWS] == (
+        [2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 16, 16, 16, 16]
+    )
+
+
+@pytest.mark.parametrize("tp", glm54.TP_SIZES)
+def test_the_kernel_takes_every_width_s_options(monkeypatch, tp):
+    # it refuses some options at some widths; nothing is compiled here
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+    from sgl_amd_mono.common import peer
+    from sgl_amd_mono.glm53.gfx950 import runner
+
+    class Built(Exception):
+        pass
+
+    def stop(*_, **__):
+        raise Built
+
+    monkeypatch.setattr(peer, "PeerBuffer", stop)
+    mxfp8 = tp == glm54.TP_OF["mxfp8"]
+    for rows in glm54.tp_widths(tp):
+        for indexer, window in ((False, 128), (False, 0), (True, 0)):
+            key = runner.Glm53Build(
+                rows=rows,
+                tp=tp,
+                launches_per_step=1,
+                with_indexer=indexer,
+                index_max_seq=1 << 17 if indexer else 0,
+                fp8_shuffled=True,
+                mxfp4=not mxfp8,
+                native_fp4=not mxfp8,
+                mxfp8=mxfp8,
+                window=window,
+                rope_rows=True,
+                shared_terms=1 if mxfp8 else glm54.SHARED_TERMS,
+                **glm54.moe_options(rows, tp),
+            )
+            with pytest.raises(Built):
+                runner.Glm53Runtime(key, 0, None, "cpu")
 
 
 def _layout():
@@ -150,11 +213,133 @@ def test_the_shared_expert_must_be_bf16():
 
     experts = SimpleNamespace(w13_weight=torch.empty(256, 2 * 2048, 1))
     moe = SimpleNamespace(experts=experts, shared_experts=_shared_expert())
-    assert shared_reason(moe) is None
+    assert shared_reason(moe, 3, {}) is None
     moe.shared_experts = _shared_expert(torch.float8_e4m3fn)
-    assert "gate_up_proj" in shared_reason(moe)
+    assert "gate_up_proj" in shared_reason(moe, 3, {})
     moe.shared_experts = None
-    assert shared_reason(moe) == "no shared expert"
+    assert shared_reason(moe, 3, {}) == "no shared expert"
+
+
+def test_unshuffled_mxfp8_experts_are_named():
+    from sgl_amd_mono.glm53.gfx950.weights import N_EXPERTS, experts_reason
+
+    w13 = torch.empty(N_EXPERTS, 512, 64, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(N_EXPERTS * 512, 2, dtype=torch.uint8)
+    experts = SimpleNamespace(
+        w13_weight=w13,
+        w13_weight_scale_inv=scales,
+        moe_runner_config=SimpleNamespace(activation="silu"),
+        quant_method=SimpleNamespace(
+            runner=SimpleNamespace(
+                runner_backend=SimpleNamespace(is_aiter=lambda: True)
+            )
+        ),
+    )
+    moe = SimpleNamespace(experts=experts)
+    assert "needs MXFP8 experts shuffled" in experts_reason(moe, N_EXPERTS)
+    w13.is_shuffled = True
+    assert experts_reason(moe, N_EXPERTS) is None
+    assert "257 experts" in experts_reason(moe)  # the draft's shared one is apart too
+    assert glm54_draft._Draft.experts == N_EXPERTS
+
+
+def _mxfp8_tensors(g, experts: int, inter: int, hidden: int) -> dict:
+    """Random MXFP8 experts as a checkpoint holds them, by (projection, kind)."""
+    out = {}
+    for proj in ("gate", "up", "down"):
+        n, k = (hidden, inter) if proj == "down" else (inter, hidden)
+        w = torch.randint(0, 256, (experts, n, k), dtype=torch.uint8, generator=g)
+        s = torch.randint(0, 255, (experts, n, k // 32), dtype=torch.uint8, generator=g)
+        out[proj, "weight"], out[proj, "weight_scale_inv"] = w, s
+    return out
+
+
+def _load_shared(copies, load, layer: int, full: dict, rank: int, tp: int):
+    parallel = SimpleNamespace(tp_rank=rank, tp_size=tp)
+    with mock.patch("sglang.srt.runtime_context.get_parallel", return_value=parallel):
+        for (proj, kind), t in full.items():
+            name = f"layers.{layer}.mlp.shared_experts.{proj}_proj.{kind}"
+            load(copies, None, f"model.language_model.{name}", t[0])
+            load(
+                copies, None, f"model.language_model.layers.{layer}.mlp.gate.{kind}", t
+            )
+
+
+def test_the_load_hooks_keep_their_own_layers_shared_experts():
+    full = _mxfp8_tensors(torch.Generator().manual_seed(1), 1, 512, 64)
+    model = SimpleNamespace(loop_layout=_layout())
+
+    def target(copies, _, name, t):
+        glm54.SPEC.load_tensor(copies, model, name, t)
+
+    for load, layer, other in (
+        (target, 77, 78),
+        (glm54_draft.SPEC.load_tensor, 78, 77),
+    ):
+        copies: dict = {}
+        _load_shared(copies, load, other, full, 3, 8)
+        assert not copies
+        bf16 = {k: t.to(torch.bfloat16) for k, t in full.items()}
+        _load_shared(copies, load, layer, bf16, 3, 8)
+        assert not copies  # the MXFP4 checkpoint's shared expert
+        _load_shared(copies, load, layer, full, 3, 8)
+        assert {k[1] for k in copies} == {layer} and len(copies) == 6
+        for (_, _, proj, kind), kept in copies.items():
+            t = full[proj, kind][0]
+            want = t.chunk(8, 1 if proj == "down" else 0)[3]
+            assert torch.equal(kept, want), (proj, kind)
+
+
+def test_an_mxfp8_shared_expert_joins_the_routed_ones_in_their_layout():
+    shuffle = pytest.importorskip("aiter.ops.shuffle")
+    from sgl_amd_mono.glm54 import weights
+
+    inter, hidden, tp, rank = 512, 256, 2, 1
+    full = _mxfp8_tensors(torch.Generator().manual_seed(2), 257, inter, hidden)
+    mine = {
+        (proj, kind): t.chunk(tp, 2 if proj == "down" else 1)[rank].contiguous()
+        for (proj, kind), t in full.items()
+    }
+
+    def served(count):  # the first ``count`` experts as SGLang keeps them for AITER
+        both = [torch.cat([mine["gate", k], mine["up", k]], 1)[:count] for k in KINDS]
+        down = [mine["down", k][:count].contiguous() for k in KINDS]
+        flat = both[1].reshape(-1, both[1].shape[-1])
+        return (
+            shuffle.shuffle_weight_a16w4(both[0].view(torch.float8_e4m3fn), 16, True),
+            shuffle.shuffle_scale_a16w4(flat, count, True),
+            shuffle.shuffle_weight_a16w4(down[0].view(torch.float8_e4m3fn), 16, False),
+            shuffle.shuffle_scale(down[1].reshape(-1, down[1].shape[-1])),
+        )
+
+    KINDS = ("weight", "weight_scale_inv")
+    experts = SimpleNamespace(
+        **{
+            name: torch.nn.Parameter(t, requires_grad=False)
+            for name, t in zip(weights.MXFP8_NAMES, served(256))
+        }
+    )
+    moe = SimpleNamespace(experts=experts, shared_experts=SimpleNamespace())
+    copies: dict = {}
+    assert "were not seen at load" in weights.shared_reason(moe, 5, copies)
+    model = SimpleNamespace(loop_layout=_layout())
+    shared = {k: t[256:] for k, t in full.items()}
+
+    def load(c, _, name, t):
+        glm54.SPEC.load_tensor(c, model, name, t)
+
+    _load_shared(copies, load, 5, shared, rank, tp)
+    assert weights.shared_reason(moe, 5, copies) is None
+    fused = weights.fuse_shared_expert(moe, 5, copies, 1)
+    assert {k[0] for k in copies} == {"shared expert as MXFP8"}  # the shards are freed
+    for name, got, want, routed in zip(
+        weights.MXFP8_NAMES, fused, served(257), served(256)
+    ):
+        got, want = got.view(torch.uint8).flatten(), want.view(torch.uint8).flatten()
+        assert torch.equal(got, want), name
+        at = getattr(experts, name)
+        assert at.shape == routed.shape and at.data_ptr() == got.data_ptr(), name
+        assert torch.equal(at.view(torch.uint8), routed.view(torch.uint8)), name
 
 
 class _Op:

@@ -44,29 +44,51 @@ from sgl_amd_mono.glm54.config import TEXT_CONFIG, WINDOW
 
 logger = logging.getLogger(__name__)
 
-TP_SIZES = (4,)
-# a build has those its decode graphs need: 6 is one request with five draft steps
-WIDTHS = (2, 4, 6, 8, 10, 12)
+# the TP size each checkpoint's launches are tuned for, by its quantization method
+TP_OF = {"quark": 4, "mxfp8": 8}
+FORMAT_OF = {"quark": "MXFP4", "mxfp8": "MXFP8"}
+TP_SIZES = tuple(sorted(TP_OF.values()))
+# a build has those of these its decode graphs need, up to the TP size's last in
+# ``TUNED_MOE``: 6 is one request with five draft steps
+WIDTHS = (2, 4, 6, 8, 10, 12, 16)
 ROWS = tuple(range(1, max(WIDTHS) + 1))
 # the MXFP4 terms the launches read the bf16 shared expert as (``weights.py``)
 SHARED_TERMS = 2
-# the ``Glm53Build`` options each width of the MoE layers is fastest with, beside ``lean``,
-# which every launch has (test/kernels/glm53/check_build.py --time). A launch's values are
-# those of a build without them, bit for bit, or up to the order of sums (``share_reads``)
+# the ``Glm53Build`` options each width of the MoE layers is fastest with at a TP size,
+# beside ``lean``, which every launch has (test/kernels/glm53/check_build.py --time). A
+# launch's values are those of a build without them, bit for bit, or up to the order of
+# sums (``share_reads``)
 TUNED_MOE = {
-    2: {},
     4: {
-        "share_reads": True,
-        "l2_values": True,
-        "predict": 4,
-        "down_ahead": 3,
-        "early_down": 3,
+        2: {},
+        4: {
+            "share_reads": True,
+            "l2_values": True,
+            "predict": 4,
+            "down_ahead": 3,
+            "early_down": 3,
+        },
+        6: {},
+        8: {"two_shot": True, "l2_values": True, "predict": 4},
+        10: {},
+        12: {"l2_handoff": True, "predict": 5},
     },
-    6: {},
-    8: {"two_shot": True, "l2_values": True, "predict": 4},
-    10: {},
-    12: {"l2_handoff": True, "predict": 5},
+    8: {
+        2: {},
+        4: {},
+        6: {},
+        8: {"predict": 4},
+        10: {},
+        12: {"predict": 4},
+        16: {"l2_handoff": True},
+    },
 }
+
+
+def tp_widths(tp: int) -> tuple[int, ...]:
+    """The widths the launches are built for at a TP size."""
+    return tuple(TUNED_MOE[tp])
+
 
 # The SGLang names this module reads beside ``glm53/spec.py``'s (test/unit/test_contract.py
 # pins them)
@@ -87,7 +109,10 @@ SGLANG_READS = {
         "first_coda_slot",
         "region_boundaries",
         "is_loop_slot",
+        "effective_to_physical",
+        "physical_layers",
     ),
+    "srt/environ.py": ("SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE",),
     "srt/models/deepseek_v2.py": (
         "rotary_emb",
         "attn_mqa",
@@ -153,6 +178,31 @@ def _text(hf_config):
     return getattr(hf_config, "text_config", hf_config)
 
 
+def _quant_reasons(cfg, quant: dict) -> list[str]:
+    """Why the checkpoint's formats, or its TP size, are not ones the launches run."""
+    from sglang.srt.environ import envs
+
+    method, reasons = quant.get("quant_method"), []
+    if method not in TP_OF:
+        return [f"needs the MXFP4 or the MXFP8 checkpoint, got {method!r}"]
+    if cfg.tp_size != TP_OF[method]:
+        reasons.append(
+            f"the {FORMAT_OF[method]} checkpoint needs --tp-size {TP_OF[method]}"
+        )
+    if method == "quark":
+        if (why := glm53._quant_reason(quant)) is not None:
+            reasons.append(why)
+        return reasons
+    if quant.get("fmt") != "e4m3":
+        reasons.append(f"needs MXFP8 weights in E4M3, got {quant.get('fmt')!r}")
+    if not envs.SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE.get():
+        reasons.append(
+            "the MXFP8 checkpoint needs SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE=1: the "
+            "launches run the attention in block FP8"
+        )
+    return reasons
+
+
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
     text = _text(hf_config)
     reasons = [
@@ -177,12 +227,9 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         or cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
     ):
         reasons.append("MTP verifies one draft chain: topk 1, draft tokens = steps + 1")
-    quant = getattr(hf_config, "quantization_config", None) or {}
-    if quant.get("quant_method") != "quark":
-        # the shared expert's copies and the experts' launches are MXFP4 alone
-        reasons.append(f"needs the MXFP4 checkpoint, got {quant.get('quant_method')!r}")
-    elif (why := glm53._quant_reason(quant)) is not None:
-        reasons.append(why)
+    reasons += _quant_reasons(
+        cfg, getattr(hf_config, "quantization_config", None) or {}
+    )
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
     return reasons
@@ -216,7 +263,10 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
         if is_dense(layer):
             why = dense_reason(layer, p.tp_size)
         else:
-            why = experts_reason(layer.mlp, N_EXPERTS) or shared_reason(layer.mlp)
+            physical = model.loop_layout.effective_to_physical[i]
+            why = experts_reason(layer.mlp, N_EXPERTS) or shared_reason(
+                layer.mlp, physical, copies
+            )
         if why is not None:
             reasons.append(f"slot {i}: {why}")
         names = unshuffled_projections(layer)
@@ -558,9 +608,9 @@ def _window_lookup(backend, layer, forward_batch):
     )
 
 
-def moe_options(rows: int) -> dict:
+def moe_options(rows: int, tp: int) -> dict:
     """The ``Glm53Build`` options of a MoE layer's launch of ``rows`` rows."""
-    return {"lean": True, **TUNED_MOE[rows]}
+    return {"lean": True, **TUNED_MOE[tp][rows]}
 
 
 def _build(model, hf_config, ctx) -> _Built:
@@ -583,27 +633,31 @@ def _build(model, hf_config, ctx) -> _Built:
         embedding,
         head_weights,
         is_dense,
+        is_mxfp8,
         layer_weights,
         rope_tables,
     )
-    from sgl_amd_mono.glm54.weights import NAMES, fuse_shared_expert
+    from sgl_amd_mono.glm54.weights import expert_names, fuse_shared_expert
 
     p, lm, layout = get_parallel(), model.model, model.loop_layout
     tp, rank, copies = p.tp_size, p.tp_rank, ctx.copies
     device = lm.layers[0].input_layernorm.weight.device
     owned = _owned(layout)
     partner = dict(layout.alias_pairs)
+    mxfp8 = is_mxfp8(lm.layers[owned[-1]].mlp.experts)
+    terms = 1 if mxfp8 else SHARED_TERMS
     weights = {}
     for i in owned:
         layer = lm.layers[i]
         dense = is_dense(layer)
+        physical = layout.effective_to_physical[i]
         fused = (
-            None if dense else fuse_shared_expert(layer.mlp, i, copies, SHARED_TERMS)
+            None if dense else fuse_shared_expert(layer.mlp, physical, copies, terms)
         )
         weights[i] = layer_weights(layer, i, tp, copies, fused=fused)
     for dst, src in layout.alias_pairs:
         # a second-cycle slot holds its partner's Parameters: the same storage again
-        for name in NAMES:
+        for name in expert_names(lm.layers[src].mlp.experts):
             to, of = (getattr(lm.layers[j].mlp.experts, name) for j in (dst, src))
             if to.data_ptr() != of.data_ptr():
                 to.data = of.data
@@ -648,7 +702,7 @@ def _build(model, hf_config, ctx) -> _Built:
             f"the server's context is {context_len}"
         )
     max_seq = -(-context_len // INDEX_KEYS_PER_TASK) * INDEX_KEYS_PER_TASK
-    cap = max(WIDTHS)
+    cap = max(tp_widths(tp))
     widths = sorted({glm53._width(r, WIDTHS) for r in ctx.widths if r <= cap})
     if not widths:
         raise ValueError(
@@ -685,10 +739,11 @@ def _build(model, hf_config, ctx) -> _Built:
                 vocab_rows=vocab_rows if name == "embed" else 0,
                 mxfp4=one.mxfp4,
                 native_fp4=one.mxfp4,
+                mxfp8=one.mxfp8,
                 window=WINDOW if name == "loop" else 0,
                 rope_rows=True,
-                shared_terms=1 if one.dense else SHARED_TERMS,
-                **({"lean": True} if one.dense else moe_options(w)),
+                shared_terms=1 if one.dense else terms,
+                **({"lean": True} if one.dense else moe_options(w, tp)),
             )
             rt = runtimes[w, name] = runtime(key)
             for n, s in enumerate(members):
@@ -717,19 +772,29 @@ def _build(model, hf_config, ctx) -> _Built:
         for (rw, _), rt in runtimes.items():
             if rw == w:
                 rt.precompile()
+    # SGLang's startup line lists every batch size within the spec's widths, which are not
+    # per TP size: say which of those steps this TP size's launches do not take
+    fallback = sorted(r for r in ctx.widths if r > cap)
     logger.info(
         "monokernel %s: TP%d builds %s at widths %s; steps of more than %d rows run "
-        "SGLang's forward",
+        "SGLang's forward%s",
         SPEC.name,
         tp,
         {k: len(v) for k, v in kinds.items()},
         widths,
         cap,
+        f", the routed steps of {fallback} rows too" if fallback else "",
     )
     rows = {w: _Rows(w, lists, device) for w in widths}
     built = _Built(model, slots, runtimes, heads, epochs, rows, device, context_len)
     built.prewarm()
     return built
+
+
+def _load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
+    from sgl_amd_mono.glm54.weights import keep_shared
+
+    keep_shared(copies, range(model.loop_layout.physical_layers), name, tensor)
 
 
 SPEC = MonoSpec(
@@ -759,4 +824,5 @@ SPEC = MonoSpec(
     build=_build,
     api_version=1,  # SGLang's MONOKERNEL_API_VERSION
     config_disable_reasons=_config_disable_reasons,
+    load_tensor=_load_tensor,
 )

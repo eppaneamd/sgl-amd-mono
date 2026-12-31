@@ -3,9 +3,10 @@
 this one has, once and unlooped, with GLM-5.4's differences:
 
 - a row's rotary factors come from its three-axis position;
-- the checkpoint keeps the layer in bf16 and SGLang its shared expert apart, so the
+- the MXFP4 checkpoint keeps the layer in bf16 and SGLang its shared expert apart, so the
   launch reads block-FP8 copies of all 257 experts. A draft only proposes tokens: the
-  target verifies each one, so the copies can cost accepted tokens, not accuracy;
+  target verifies each one, so the copies can cost accepted tokens, not accuracy. The
+  MXFP8 checkpoint's are MXFP8, read as the target's (``weights.py``);
 - draft decode steps run on the launches under rejection sampling too, which SGLang turns
   on for EAGLE on ROCm: it samples the proposal, and keeps the distribution it sampled
   from, on the tail's logits, as it does for the draft extend's. SGLang captures its
@@ -21,17 +22,34 @@ import msgspec
 import torch
 
 from sgl_amd_mono.glm53 import draft as glm53
-from sgl_amd_mono.glm54.spec import ROWS, TP_SIZES, WIDTHS
+from sgl_amd_mono.glm53.gfx950.weights import N_EXPERTS
+from sgl_amd_mono.glm54.config import CHECKPOINT_LAYERS
+from sgl_amd_mono.glm54.spec import ROWS, TP_SIZES, WIDTHS, tp_widths
+
+
+def _load_tensor(copies: dict, model, name: str, tensor: torch.Tensor) -> None:
+    from sgl_amd_mono.glm54.weights import keep_shared
+
+    # the checkpoint keeps the NextN layer after the target's
+    keep_shared(copies, range(CHECKPOINT_LAYERS, CHECKPOINT_LAYERS + 1), name, tensor)
 
 
 def _layer_weights(decoder, layer_id: int, tp: int, copies: dict):
-    from sgl_amd_mono.glm53.gfx950.weights import layer_weights
-    from sgl_amd_mono.glm54.weights import experts_as_fp8, shared_reason
+    from sgl_amd_mono.glm53.gfx950.weights import is_mxfp8, layer_weights
+    from sgl_amd_mono.glm54.weights import (
+        experts_as_fp8,
+        fuse_shared_expert,
+        shared_reason,
+    )
 
-    why = shared_reason(decoder.mlp)
+    moe = decoder.mlp
+    why = shared_reason(moe, CHECKPOINT_LAYERS, copies)
     if why is not None:
         raise ValueError(f"GLM-5.4 MTP draft: {why}")
-    fused = experts_as_fp8(decoder.mlp, layer_id, copies)
+    if is_mxfp8(moe.experts):
+        fused = fuse_shared_expert(moe, CHECKPOINT_LAYERS, copies, 1)
+    else:
+        fused = experts_as_fp8(moe, layer_id, copies)
     return layer_weights(decoder, layer_id, tp, copies, fused=fused)
 
 
@@ -51,7 +69,8 @@ class _MropeLayer:
 class _Draft(glm53._Draft):
     name = "glm54_nextn_hip"
     WIDTHS = WIDTHS
-    tp_widths = staticmethod(lambda tp: WIDTHS)
+    tp_widths = staticmethod(tp_widths)
+    experts = N_EXPERTS  # the shared one is a module of its own
     rope_rows = True
     sampled_decode = True
     layer_weights = staticmethod(_layer_weights)
@@ -87,4 +106,5 @@ SPEC = msgspec.structs.replace(
         for isa, limits in glm53.SPEC.devices.items()
     },
     build=functools.partial(glm53._build, draft_cls=_Draft),
+    load_tensor=_load_tensor,
 )

@@ -45,8 +45,8 @@ class Arms:
 
     def __init__(self, kind, at, n, similar, args, rank, tp, group, device, stop):
         self.kind, self.device = kind, device
-        # GLM-5.4's launches: MXFP4 experts, the dense MLPs as block FP8
-        args.mxfp4 = args.native_fp4 = kind != "dense"
+        # GLM-5.4's launches: MXFP4 or MXFP8 experts, the dense MLPs as block FP8
+        args.mxfp4 = args.native_fp4 = kind != "dense" and not args.mxfp8
         args.build = {"rope_rows": True}
         self.model = m = cl.Model(
             [kind] * n,
@@ -207,6 +207,7 @@ def main() -> int:
     ap.add_argument("--kv", choices=("bf16", "fp8"), default="fp8")
     ap.add_argument("--deadline", type=float, default=20.0)
     ap.add_argument("--shared-terms", type=int, default=2)
+    ap.add_argument("--mxfp8", action="store_true", help="MXFP8 experts, not MXFP4")
     ap.add_argument(
         "--similar", type=float, default=0.0, help="--time: rows routing alike"
     )
@@ -215,6 +216,8 @@ def main() -> int:
     ap.add_argument("--reps", type=int, default=150)
     ap.add_argument("--trials", type=int, default=7)
     args = ap.parse_args()
+    if args.mxfp8:
+        args.shared_terms = 1
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device("cuda", torch.cuda.current_device())

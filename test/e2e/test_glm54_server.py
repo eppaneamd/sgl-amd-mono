@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.4 (MXFP4) with --enable-amd-monokernel on MI350X or MI355X, TP4 (RFC #43949):
-MTP verify steps of 1 to 3 requests (4 to 12 rows) and the NextN draft's steps on the
-launches, more requests on SGLang's forward, with requests joining and leaving a batch
-that steps past the widths and back (a short GSM8K run and the draft's accept length, for
+"""GLM-5.4 with --enable-amd-monokernel on MI350X or MI355X (RFC #43949), the MXFP4
+checkpoint at TP4 or the MXFP8 one at TP8 (``glm54_server.py``): MTP verify steps of 1 to 3
+requests (4 to 12 rows; TP8: to 4, 16 rows) and the NextN draft's steps on the launches,
+more requests on SGLang's forward, with requests joining and leaving a batch that steps
+past the widths and back (a short GSM8K run and the draft's accept length, for
 gross failures); their tokens scored again by prefill (KL consistency); each pass, the
 second cycle's included, the tail and each draft step against SGLang's, in verify steps of
 4 and 6 rows a request and in decode steps; and a fault on one rank that stops the server
@@ -16,7 +17,7 @@ import unittest
 from types import SimpleNamespace
 
 import requests
-from glm54_server import ARGS, BASE, ENV, MODEL, mtp
+from glm54_server import ARGS, BASE, ENV, MODEL, REQUESTS, mtp
 from prefill_match import assert_matches_prefill
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
@@ -32,6 +33,8 @@ LAUNCH_TIMEOUT = 3600
 GSM8K_BOUND = 0.90
 ACCEPT_BOUND = 2.2
 KL_BOUND = 0.12
+# the counts of requests whose verify steps run on the launches
+ROUTED = range(1, REQUESTS + 1)
 # passes 54 to 81 are the second cycle's
 SECOND_CYCLE = range(54, 82)
 
@@ -79,8 +82,8 @@ class TestMonokernelMtp(CustomTestCase):
             f.close()
 
     def test_gsm8k_and_accept_length_past_the_largest_width(self):
-        # 8 requests run at a time: the batch steps past three requests as it fills, and
-        # back as it drains. A row that attends the wrong keys of its draft chain lowers
+        # 8 requests run at a time: the batch steps past ``ROUTED`` as it fills, and back
+        # as it drains. A row that attends the wrong keys of its draft chain lowers
         # the accept length before the score
         metrics = run_sgl_eval(
             SimpleNamespace(
@@ -103,21 +106,31 @@ class TestMonokernelMtp(CustomTestCase):
         self.assertGreater(accept, ACCEPT_BOUND)
 
     def test_routed_steps_match_prefill(self):
-        # 1 to 3 requests run on the launches, 4 on SGLang's forward
-        for batch in (1, 2, 3, 4):
+        # ``ROUTED`` on the launches, one request more on SGLang's forward
+        for batch in (*ROUTED, REQUESTS + 1):
             requests.post(DEFAULT_URL_FOR_TEST + "/flush_cache").raise_for_status()
             assert_matches_prefill(
                 MODEL, KL_BOUND, batch, max_new_tokens=512, trust_remote_code=True
             )
         # the target's verify graphs, and the draft's extend and decode steps
         log = _read(self.log)
+        # SGLang's line lists the steps within the spec's widths, 16 rows at both TP
+        # sizes; the package's own names those this TP size's launches do not take
+        self.assertIn(
+            "glm54_hip on gfx950 runs target_verify steps of batch size [1, 2, 3, 4] x 4",
+            log,
+        )
+        last = 4 * REQUESTS
+        fallback = "" if last == 16 else ", the routed steps of [16] rows too"
         self.assertRegex(
             log,
-            r"glm54_hip on gfx950 runs target_verify steps of batch size \[1, 2, 3\]",
+            f"steps of more than {last} rows run SGLang's forward"
+            + re.escape(fallback)
+            + "\n",
         )
         steps = re.findall(r"runs the MTP draft step \('(\w+)', (\d+), (\d+)\)", log)
-        want = {("DRAFT_EXTEND_V2", str(n), str(4 * n)) for n in (1, 2, 3)}
-        want |= {("DECODE", str(n), str(n)) for n in (1, 2, 3)}
+        want = {("DRAFT_EXTEND_V2", str(n), str(4 * n)) for n in ROUTED}
+        want |= {("DECODE", str(n), str(n)) for n in ROUTED}
         self.assertLessEqual(want, set(steps))
 
 
@@ -127,25 +140,24 @@ class TestMonokernelCheck(CustomTestCase):
 
     def test_each_verify_pass_within_its_numerics(self):
         # past 2048 keys, where the indexer selects, and the 128 of the second's window
-        self._check(
-            ARGS, ((1, 200), (2, 200), (3, 200)), rows=(4, 8, 12), draft_steps=3
-        )
+        batches = [(n, 200) for n in ROUTED]
+        self._check(ARGS, batches, rows=[4 * n for n in ROUTED], draft_steps=3)
 
     def test_each_verify_pass_of_six_rows_a_request(self):
         self._check([*BASE, *mtp(6)], ((1, 200), (2, 200)), rows=(6, 12), draft_steps=5)
 
     def test_each_decode_pass_within_its_numerics(self):
         # pad rows at 1, 3 and 9; short rows, whose window is their whole prompt, too
+        most = 4 * REQUESTS
         args = [
             *BASE,
             "--max-running-requests",
-            "12",
+            str(most),
             "--cuda-graph-max-bs-decode",
-            "12",
+            str(most),
         ]
-        self._check(
-            args, ((1, 2), (3, 2), (6, 200), (9, 200), (12, 200)), (1, 3, 6, 9, 12)
-        )
+        batches = ((1, 2), (3, 2), (6, 200), (9, 200), (most, 200))
+        self._check(args, batches, [n for n, _ in batches])
 
     def _check(self, args, batches, rows, draft_steps=0):
         from transformers import AutoTokenizer

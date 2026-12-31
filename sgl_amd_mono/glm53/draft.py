@@ -58,6 +58,7 @@ from sgl_amd_mono.common.hooks import check_enabled
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53 import spec as target
 from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+from sgl_amd_mono.glm53.gfx950.weights import PHYSICAL_EXPERTS
 
 logger = logging.getLogger(__name__)
 
@@ -158,8 +159,8 @@ def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
     return []
 
 
-def _standard_reasons(model, hf_config) -> list[str]:
-    """Why the draft stays on SGLang's path."""
+def _standard_reasons(model, hf_config, experts: int = PHYSICAL_EXPERTS) -> list[str]:
+    """Why the draft stays on SGLang's path; ``experts``: those in its expert tensors."""
     from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
     from sglang.srt.runtime_context import get_parallel, get_spec
 
@@ -187,7 +188,7 @@ def _standard_reasons(model, hf_config) -> list[str]:
         reasons.append(f"eh_proj is a {type(eh).__name__} ({method})")
     from sgl_amd_mono.glm53.gfx950.weights import experts_reason
 
-    why = experts_reason(model.model.decoder.mlp)
+    why = experts_reason(model.model.decoder.mlp, experts)
     if why is not None:
         reasons.append(f"the NextN experts: {why}")
     return reasons
@@ -230,6 +231,7 @@ class _Draft:
     tp_widths = staticmethod(target.tp_widths)
     rope_rows = False  # ``Glm53Build.rope_rows``: ``rows`` returns a step's own factors
     sampled_decode = False  # draft decode steps that sample run the launches too
+    experts = PHYSICAL_EXPERTS  # those in SGLang's expert tensors, the shared one too
     layer_weights = staticmethod(_layer_weights)
 
     def rows(self, positions, fb, S: int, W: int):
@@ -549,7 +551,7 @@ def _build(model, hf_config, ctx, draft_cls=_Draft):
         rope_tables,
     )
 
-    reasons = _standard_reasons(model, hf_config)
+    reasons = _standard_reasons(model, hf_config, draft_cls.experts)
     if reasons:
         logger.warning(
             "monokernel %s: the MTP draft runs SGLang's path: %s",
@@ -643,6 +645,7 @@ def _build(model, hf_config, ctx, draft_cls=_Draft):
             # target is; GLM-5.2 keeps this layer bf16, so mxfp4 is False there.
             mxfp4=weights.mxfp4,
             native_fp4=False,
+            mxfp8=weights.mxfp8,
             rope_rows=draft_cls.rope_rows,
         )
 

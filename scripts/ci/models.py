@@ -375,6 +375,29 @@ MODELS = {
         "concurrency": [1, 2, 3, 4, 8],
         "gate_concurrency": [1, 3],
     },
+    "glm54_mxfp8": {
+        "name": "GLM-5.4 (MXFP8)",
+        "blocked": "needs GLM-5.4 in SGLang (sgl-project/sglang#60922, and sgl-project/sglang#63022 on ROCm)",
+        "packages": ["glm54", "glm53"],
+        "archs": [
+            "GlmLoopForConditionalGeneration",
+            "GlmLoopForConditionalGenerationNextN",
+        ],
+        "tp": 8,
+        # its presence selects this checkpoint's recipe (test/e2e/glm54_server.py)
+        "paths": {"GLM_54_MXFP8_MODEL_PATH": "zai-org/GLM-5.4"},
+        "recipe": ("glm54_server", "ARGS"),
+        # test_glm54_kernels.py, its MXFP8 cases included, runs under glm54
+        "kernel_tests": [],
+        "e2e_tests": ["test/e2e/test_glm54_server.py"],
+        "microbench": [
+            "torchrun --nproc-per-node 8 test/kernels/glm53/time_layers.py --kind looped --rows 4,8,12,16"
+        ],
+        "evals": TEXT_EVALS,
+        # MTP verify steps of up to 4 requests (16 rows); 8 shows the fallback
+        "concurrency": [1, 2, 3, 4, 8],
+        "gate_concurrency": [1, 4],
+    },
     "glm53_mxfp4_tp2": {
         "name": "GLM-5.3 (MXFP4), TP2",
         "packages": ["glm53"],

@@ -123,7 +123,8 @@ class Draft:
         mxfp4 = getattr(args, "mxfp4", False)
         if shared is None:
             self.eh, (self.w_eh, self.emb) = eh_weights(rank, tp, device)
-            w = C.layer_weights(78, rank, tp, device, kind, mxfp4)
+            mxfp8 = getattr(args, "mxfp8", False)
+            w = C.layer_weights(78, rank, tp, device, kind, mxfp4, mxfp8=mxfp8)
 
             def build(**kw):
                 key = Glm53Build(
@@ -135,6 +136,7 @@ class Draft:
                     fp8_shuffled=True,
                     kv_fp8=args.kv == "fp8",
                     mxfp4=mxfp4 and not kw.get("head", False),
+                    mxfp8=mxfp8 and not kw.get("head", False),
                     native_fp4=mxfp4
                     and not kw.get("head", False)
                     and getattr(args, "native_fp4", False),
@@ -433,6 +435,7 @@ def main() -> int:
         "--positions", default="", help="comma-separated live-row positions"
     )
     ap.add_argument("--mxfp4", action="store_true", help="MXFP4 MLPs")
+    ap.add_argument("--mxfp8", action="store_true", help="MXFP8 experts")
     ap.add_argument(
         "--native-fp4", action="store_true", help="MXFP8 x MXFP4 MFMA (with --mxfp4)"
     )

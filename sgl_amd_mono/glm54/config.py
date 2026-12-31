@@ -19,3 +19,7 @@ TEXT_CONFIG = {
     loop_coda_layers=24,
     loop_swa_window=WINDOW,
 )
+# the layers the checkpoint holds before its NextN layer
+CHECKPOINT_LAYERS = sum(
+    TEXT_CONFIG[k] for k in ("loop_prelude_layers", "loop_layers", "loop_coda_layers")
+)
