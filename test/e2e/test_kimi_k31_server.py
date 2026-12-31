@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 import torch
+from e2e_utils import SKIP_PR_FAST
 from kimi_k31_server import ARGS, ENV, MODEL
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.kl_test_utils import (
@@ -93,6 +94,7 @@ class TestMonokernelKimiK31(CustomTestCase):
             trust_remote_code=True,
         )
 
+    @SKIP_PR_FAST
     def test_gsm8k(self):
         # The client sends two at a time to keep the queue full; the server
         # serialises them, so every verify step is covered.

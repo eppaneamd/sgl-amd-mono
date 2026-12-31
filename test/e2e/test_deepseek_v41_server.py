@@ -21,6 +21,7 @@ from deepseek_v41_server import (
     ENV,
     MODEL,
 )
+from e2e_utils import SKIP_PR_FAST
 from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
 from sglang.test.kl_test_utils import (
     compare_kl_divergence,
@@ -129,6 +130,7 @@ class _Serving:
         for line in self.RUNS:
             self.assertIn(line, log)
 
+    @SKIP_PR_FAST
     def test_gsm8k_past_the_largest_width(self):
         args = SimpleNamespace(
             num_shots=8,
@@ -175,6 +177,7 @@ class TestMonokernelVerify(_Serving, CustomTestCase):
         "DSV4.1 glue post_combine: one launch",
     )
 
+    @SKIP_PR_FAST
     def test_long_prompts_match_prefill(self):
         # past the candidate span every verify step is two-level: all three K2i launch kinds
         prompts = _long_prompts()
@@ -224,6 +227,7 @@ class TestMonokernelVerify(_Serving, CustomTestCase):
         self.assertIn(PASSKEY, text)
 
 
+@SKIP_PR_FAST
 class TestMonokernelDecode(_Serving, CustomTestCase):
     """Decode steps without DSpark: above 48 rows the normal path."""
 
@@ -234,6 +238,7 @@ class TestMonokernelDecode(_Serving, CustomTestCase):
     )
 
 
+@SKIP_PR_FAST
 class TestMonokernelFault(CustomTestCase):
     expect_server_exit = True
 

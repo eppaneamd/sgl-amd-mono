@@ -34,9 +34,9 @@ after, on that commit: `image-baked-mono-unit-tests` (in `common`) and
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `unit-tests (CPU)`, every push | ✓ | | | | | | |
 | `common`, in every run | ✓ | ✓ | | | | | |
-| PR: only the model's tests changed | | ✓ | ✓ | ✓ | ✓ | | |
-| PR: shared code changed, or code of more than 3 models (2-canary gate; all models with `run-ci-all`) | | ✓ | ✓ | ✓ | ✓ | | `[Perf]` / `run-ci-perf` |
-| PR: the model's own code changed | | ✓ | ✓ | ✓ | ✓ | ✓ | `[Perf]` / `run-ci-perf` |
+| PR: only the model's tests changed | | ✓ (fast) | ✓ | `run-ci-full` / no e2e | ✓ (fast) | | |
+| PR: shared code changed, or code of more than 3 models (2-canary gate; all models with `run-ci-all`) | | ✓ (fast) | ✓ | `run-ci-full` / no e2e | ✓ (fast) | `run-ci-accuracy` / `run-ci-extra` / `run-ci-full` | `[Perf]` / `run-ci-perf` |
+| PR: the model's own code changed | | ✓ (fast) | ✓ | `run-ci-full` / no e2e | ✓ (fast) | `run-ci-accuracy` / `run-ci-extra` / `run-ci-full` | `[Perf]` / `run-ci-perf` |
 | nightly | | ✓ | ✓ | ✓ | ✓ | ✓ (GSM8K) | ✓ (1-sided vs off ref) |
 | weekly | | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
@@ -49,14 +49,22 @@ after, on that commit: `image-baked-mono-unit-tests` (in `common`) and
   source of the newest ROCm image: on main (2026-12-07) 562 passed, 14 skipped,
   and 38 need AITER or a GPU. Those 38 are named, not failed, and run in `common`
   after the label. So a green CPU job does not replace `common`.
-- A model's job runs them in this order: `[image-baked-mono-server-startup →] server-startup →
+- A model's job runs them in this order: `[image-baked-mono-server-startup →] [server-startup →]
   server-tests → kernel-tests → kernel-speed → [server-accuracy → server-speed]`.
 - A PR test stops at its first failed check: the checks after it are not run (⏭️),
-  and `server-tests` runs with `pytest -x`. The nightly and weekly run every check,
-  without `-x`.
-- Outside the weekly run, `kernel-tests` runs with `MONO_CI_QUICK_KERNELS=1`: the
-  tests that read it (DeepSeek-V4.1's and GLM-5.3's) check the widths they pick as
-  representative; the weekly run sweeps every width.
+  and `server-tests` runs with `pytest -x`. By default, PR jobs run the fast gate
+  (`MONO_CI_PR_FAST=1`): `server-startup` is folded into `server-tests` for models
+  with `e2e_tests` (every active served model's PR server asserts its monokernel
+  routing lines and KL-vs-prefill), while 200-Q e2e GSM8K, multi-server eager
+  `SGLANG_AMD_MONO_CHECK=1`, and per-model `TestMonokernelFault` run on Nightly,
+  Weekly, or PRs with `run-ci-full`. Adding `run-ci-accuracy` (GSM8K) or
+  `run-ci-extra` (GSM8K + GPQA) adds 1,319-Q `server-accuracy` while keeping
+  `MONO_CI_PR_FAST=1` for e2e and kernel checks. The nightly and weekly run every
+  check, without `-x` or `MONO_CI_PR_FAST`.
+- Outside the weekly run, `kernel-tests` runs with `MONO_CI_QUICK_KERNELS=1` (and
+  `MONO_CI_PR_FAST=1` on default PRs for boundary widths at the served TP size);
+  the nightly checks the wider `QUICK_WIDTHS`/multi-TP matrix, and the weekly run
+  sweeps every width.
 - `scope.py` (PR) and `models.py nightly|weekly` write each job's list;
   `run_model.py --checks` runs it; `report.py` prints one check table a job, one
   row a check. A check that is not in a job's list is not in its table: in the PR
@@ -73,25 +81,26 @@ PR CI
    │    ├─ unit-tests .................. test/unit/*, in the SGLang image
    │    └─ kernel-tests ................ test/kernels/test_guard_*.py, test_compiled_dispatch.py
    └─ test (<model>)         one per model the PR touches; stops at the first failed check
-        ├─ server-startup .............. no test file: start the server, 8 requests
-        ├─ server-tests ................ test/e2e/test_<model>_server.py
-        ├─ kernel-tests ................ test/kernels/test_<model>_*.py
+        ├─ server-startup .............. run-ci-full (or models without e2e_tests); otherwise folded into server-tests
+        ├─ server-tests ................ test/e2e/test_<model>_server.py (fast single-server routing + KL on PR; full with run-ci-full)
+        ├─ kernel-tests ................ test/kernels/test_<model>_*.py (boundary widths on PR; full quick matrix with run-ci-full)
         ├─ kernel-speed ................ test/kernels/<model>/ timing scripts
-        ├─ server-accuracy ............. no test file: GSM8K, monokernels on vs off (the model's own code changed)
-        └─ server-speed ................ no test file: load test against the base branch (code changed)
+        ├─ server-accuracy ............. GSM8K on PRs with run-ci-accuracy / run-ci-full (plus GPQA with run-ci-extra)
+        └─ server-speed ................ 2-sided load test against base on [Perf] PRs or with run-ci-perf
 
 Nightly CI                   main + the newest SGLang image; a failed check stops nothing
 ├─ nightly (common)
 │    ├─ image-baked-mono-unit-tests .... test/unit/* of the sgl-amd-mono in the image
 │    ├─ unit-tests ..................... test/unit/*
 │    └─ kernel-tests ................... test/kernels/test_guard_*.py, test_compiled_dispatch.py
-└─ nightly (<model>)         deepseek_v41, glm53, qwen38_flash_next
+└─ nightly (<model>)         deepseek_v41, ergo, glm53, glm53_flash, kimi_k31, qwen38_flash_next
      ├─ image-baked-mono-server-startup  the server on the sgl-amd-mono in the image
      ├─ server-startup
-     ├─ server-tests ................... test/e2e/test_<model>_server.py
+     ├─ server-tests ................... test/e2e/test_<model>_server.py (full multi-server + GSM8K + CHECK=1 + fault)
      ├─ kernel-tests ................... test/kernels/test_<model>_*.py
      ├─ kernel-speed
-     └─ server-accuracy ................ GSM8K, monokernels on, against the monokernel-off reference (or an off side when it lacks the recipe)
+     ├─ server-accuracy ................ GSM8K, monokernels on, against the monokernel-off reference (or an off side when it lacks the recipe)
+     └─ server-speed ................... 1-sided load test against the cached weekly monokernel-off reference
 
 Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + every benchmark, on and off
 ```
@@ -113,10 +122,17 @@ Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + ever
   ("Not run"), from a GitHub-hosted runner, so a PR cannot merge without the test
   once the branch rules require it. Adding the label starts a new run; re-running a
   "Not run" one does not test (the runners check the labels the run started with).
-- `run-ci-extra` runs the same and adds GPQA to `server-accuracy` (or tick `extra`
-  when running the workflow by hand). GSM8K's short answers cannot show a loss at
-  long context; GPQA's long ones can. Use it for a PR that touches attention, the
-  KV cache or long sequences.
+- `run-ci-extra` runs the same, enables `server-accuracy`, and adds GPQA to it
+  (or tick `extra` when running the workflow by hand). GSM8K's short answers
+  cannot show a loss at long context; GPQA's long ones can. Use it for a PR that
+  touches attention, the KV cache or long sequences.
+- `run-ci-accuracy` (additive modifier alongside `run-ci`, or tick `accuracy`
+  when dispatching) adds 1,319-question `server-accuracy` (GSM8K) on the PR.
+- `run-ci-full` (additive modifier alongside `run-ci` or `run-ci-extra`, or tick
+  `full` when dispatching) disables `MONO_CI_PR_FAST` and runs the full deep PR
+  suite (`server-startup`, full multi-server e2e + eager `CHECK=1` + fault tests,
+  multi-TP kernel matrix, and `server-accuracy`). Combine with `run-ci-perf` if
+  you also want 2-sided `server-speed` on a non-`[Perf]` PR.
 - `run-ci-perf` (additive modifier alongside `run-ci` or `run-ci-extra`, or tick
   `speed` when dispatching) adds 2-sided `server-speed` on non-`[Perf]` PRs.
   `[Perf]` PRs run `server-speed` automatically.
@@ -124,21 +140,22 @@ Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + ever
   `all_models` when dispatching) expands a `SHARED_PATHS` or `>3`-package PR from
   the 2-canary gate (`deepseek_v41`, `ergo`) to all PR/touched models.
 - Or run the workflow (Actions, "PR Test (AMD)", "Run workflow") with the PR number.
-  `models` runs the named models instead of the PR's scope, each with every check;
-  `image` pins the SGLang image.
+  `models` runs the named models instead of the PR's scope, each with every check
+  (full mode); `image` pins the SGLang image.
 - **Nightly**: Sunday to Friday, on main and the newest SGLang ROCm image: `common`
-  and the models marked `nightly` in `models.py` (DeepSeek-V4.1-Flash, GLM-5.3,
-  Qwen3.8-Flash-Next). Its `server-accuracy` runs GSM8K and its `server-speed` runs
-  one-sided (`on` against the cached weekly monokernel-off reference), catching
-  accuracy or speed regressions from PRs that ran the canary gate or skipped
-  2-sided `server-speed` (non-`[Perf]` PRs) as well as regressions from a new image
-  the day it lands. Run by hand, `models` picks the models (list `common` for
-  `image-baked-mono-unit-tests`, `unit-tests` and the common `kernel-tests`). A run from a branch other than `main`, unless
-  `weekly` is ticked, has its own concurrency group: it waits for the runners, never cancels a scheduled
-  nightly waiting to start, nor is cancelled by one.
-- **Weekly**: Saturdays, the nightly's models and those marked `weekly`
-  (GLM-5.2 MXFP4, GLM-5.3 MXFP4 TP2, GLM-5.3-Flash, Kimi-K3.1, Muse-Spark,
-  MiniMax-M3.1-Flash),
+  and every active served AgentX model marked `nightly` in `models.py`
+  (DeepSeek-V4.1-Flash, Amazon Ergo, GLM-5.3, GLM-5.3-Flash, Kimi-K3.1,
+  Qwen3.8-Flash-Next). Nightly runs full multi-server `server-tests`, multi-TP
+  `kernel-tests`, `server-accuracy` (GSM8K), and one-sided `server-speed` (`on`
+  against the cached weekly monokernel-off reference), catching accuracy,
+  numerics, fault-handling, or speed regressions from fast PRs as well as
+  regressions from a new image the day it lands. Run by hand, `models` picks the
+  models (list `common` for `image-baked-mono-unit-tests`, `unit-tests` and the
+  common `kernel-tests`). A run from a branch other than `main`, unless `weekly`
+  is ticked, has its own concurrency group: it waits for the runners, never
+  cancels a scheduled nightly waiting to start, nor is cancelled by one.
+- **Weekly**: Saturdays, the nightly's 6 models and those marked `weekly`
+  (GLM-5.2 MXFP4, GLM-5.3 MXFP4 TP2, Muse-Spark, MiniMax-M3.1-Flash),
   with every check and every benchmark, monokernels on and off. Its off results are
   the reference the nightly and the PR test read until the next one. A run of the
   nightly workflow with `weekly` ticked writes that reference too, from whichever
@@ -236,7 +253,7 @@ A real report (from before `test (common)` ran `unit-tests` too):
 | ⏭️ not run | `kernel-tests`, `kernel-speed`, `server-accuracy`, `server-speed` | `server-tests` failed | – |
 ```
 
-The PR test's GPU jobs share the four runners with the nightly and with each
+The PR test's GPU jobs share the GPU runners with the nightly and with each
 other, so a run can wait hours for one. While it waits or runs, its pending
 status says where it stands: `Waiting for a GPU runner: ~N jobs ahead. Will run
 ...`, then `3/14 done; running <model>; 9 waiting, ~N jobs ahead`. The plan job
@@ -248,8 +265,8 @@ oldest first, so it is an estimate.
 The same scheduled pass cancels the scheduled nightly run when a GPU job of it has
 waited for a runner more than 12 hours (`NIGHTLY_MAX_QUEUE_HOURS` in
 `queue_status.py`) and none of its GPU jobs is running: the nightly's jobs take
-about 4.5 GPU hours, so it should end the day it starts, and the next one tests a
-newer image. GitHub cancels a whole run, so it waits for a running job to end
+about 8.5 GPU hours (~2.5–3.5 h wall-clock on four nodes), so it should end the
+day it starts, and the next one tests a newer image. GitHub cancels a whole run, so it waits for a running job to end
 rather than kill it. A nightly dispatched by hand and the weekly run are never
 cancelled this way.
 
@@ -287,25 +304,32 @@ kernel tests but nothing to serve on the nodes (Muse-Spark, MiniMax-M3.1-Flash,
 GLM-5.4) stay in; their server checks warn. A dispatch with
 `models` still runs any entry, and the weekly run runs those it lists. Of the others:
 
-- a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs
-  `server-accuracy`, plus `server-speed` on `[Perf]` PRs (or with `run-ci-perf`);
+- a model whose own package code (`sgl_amd_mono/<pkg>/`) changed runs the fast
+  PR gate (`server-tests` with folded startup routing + KL, boundary-width
+  `kernel-tests`, `kernel-speed`), plus `server-accuracy` with
+  `run-ci-accuracy` / `run-ci-extra` / `run-ci-full` and `server-speed` on
+  `[Perf]` PRs (or with `run-ci-perf`);
 - a change to `sgl_amd_mono/common/`, `sgl_amd_mono/__init__.py` or
   `pyproject.toml` runs the 2-model canary gate (`CANARY_MODELS`: `deepseek_v41`
-  and `ergo`, plus any explicitly touched model), with no `server-accuracy` and
-  with `server-speed` only on `[Perf]` / `run-ci-perf` PRs (add `run-ci-all` to
-  run every PR model). When all it changes in `sgl_amd_mono/__init__.py` is entries
-  of `SPECS` and `IMPLEMENTATIONS`, such as a new model's, that file runs only the
-  models that use those entries (`archs` and `packages` in `models.py`);
+  and `ergo`, plus any explicitly touched model) under the same fast PR gate
+  (add `run-ci-all` to run every PR model, `run-ci-accuracy`/`run-ci-extra`/`run-ci-full`
+  for `server-accuracy`, `run-ci-perf` for `server-speed`). When all it changes
+  in `sgl_amd_mono/__init__.py` is entries of `SPECS` and `IMPLEMENTATIONS`,
+  such as a new model's, that file runs only the models that use those entries
+  (`archs` and `packages` in `models.py`);
 - a PR whose code changes in more than `MAX_PACKAGES_MEASURED` (3) model packages
   (`sgl_amd_mono/<pkg>/`), such as a repo-wide refactor, runs up to 2
-  representative canaries from the touched models (preferring `CANARY_MODELS`),
-  without `server-accuracy` (and with `server-speed` only on `[Perf]` /
-  `run-ci-perf`). Add `run-ci-all` to run every touched model, or dispatch the
-  workflow by hand with `models` to include `server-accuracy`;
+  representative canaries from the touched models (preferring `CANARY_MODELS`)
+  under the fast PR gate. Add `run-ci-all` to run every touched model,
+  `run-ci-accuracy` / `run-ci-extra` / `run-ci-full` for `server-accuracy`, or
+  dispatch the workflow by hand with `models` to run every check in full mode;
 - a model whose GPU tests changed (`test/kernels/`, `test/e2e/`) but not its
-  package code runs neither: the served kernels are the base branch's. Changes
-  under `test/unit/` run only `common` (never model jobs), since `unit-tests`
-  only runs in `common` and `unit-tests (CPU)`;
+  package code runs neither `server-accuracy` nor `server-speed`: the served
+  kernels are the base branch's. Changes to shared helpers under `test/e2e/`
+  (such as `e2e_utils.py` or `prefill_match.py`) run up to 2 consuming model
+  suites (or every consuming suite with `run-ci-all`). Changes under
+  `test/unit/` run only `common` (never model jobs), since `unit-tests` only
+  runs in `common` and `unit-tests (CPU)`;
 - every PR runs `common` alongside its models.
 
 ### Sides
@@ -424,19 +448,27 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
 
 - Nodes: four MI355X nodes of a Slurm cluster: two kept for this CI and two
   shared with SGLang's scheduled MI35x jobs, which use them a few hours a day (a
-  job of either CI waits in Slurm while the other holds the node). Other CI
-  shares the partition, so `slurm_launch.sh` keeps its jobs off the other nodes. That
-  `SLURM_EXCLUDE` list is the only place that decides which nodes the CI uses
-  (it is in this repo, so every change to it is reviewed here); nothing else
-  names a node. A node added to the partition later is not excluded until it is
-  added to that list; a node feature or reservation for the CI's nodes would
+  job of either CI waits in Slurm for the GPUs the other holds). Other CI
+  shares the partition, so `slurm_launch.sh` keeps its jobs off the other nodes. Its
+  `SLURM_EXCLUDE` and `WHOLE_NODE_ONLY` lists are the only places that decide which
+  nodes the CI uses (they are in this repo, so every change to them is reviewed here);
+  nothing else names a node. A node added to the partition later is not excluded until it is
+  added to `SLURM_EXCLUDE`; a node feature or reservation for the CI's nodes would
   remove that step.
-- Runners: four, label `sgl-amd-mono-mi355x` (`runner.sh`), on a cluster host
+- GPUs: a job asks for the GPUs its model needs (`job_gpus` in `models.py`). An 8-GPU
+  job takes a whole node, whichever of the four is free; a smaller one shares v3-022 or
+  v3-123, and v3-010 and v3-060 take whole-node jobs only.
+- `server-speed` always has a node to itself. For a model of fewer than 8 GPUs its
+  GitHub job therefore submits two Slurm jobs, one after the other: the other checks,
+  then `server-speed` (only if `server-speed` is in `--checks`, the model has something
+  to measure, and, in a PR test, no earlier check failed). The second adds its row to
+  the first one's `result.json` and reuses warm node-local kernel caches when present.
+- Runners: eight, label `sgl-amd-mono-mi355x` (`runner.sh`), on a cluster host
   that can submit jobs to the partition (a login node or a runner VM; today
   `crs-m2m-cpu-spur-arc-016`, account `z1_sglangci`). A runner takes one job at a
-  time and each job takes a whole node, whichever is free, so the nodes run up
-  to four models at once and never two jobs on one node. The runner's
-  `.env` holds no node setting.
+  time; a job the nodes have no room for waits in the cluster's queue, and that
+  wait counts toward the job's GitHub timeout. The runner's `.env` holds no node
+  setting.
 - Job-start hook: the repository is public, so a PR could add a workflow of its
   own that names the runners' label. `job_started_hook.sh`, which `runner.sh`
   copies next to the runners and sets as their `ACTIONS_RUNNER_HOOK_JOB_STARTED`,
@@ -448,7 +480,7 @@ and the reviewer verifies them. OCRBench and LiveCodeBench are not in the CI yet
   log ends with `(hook <hash>)`, the copy's git blob hash: when it differs from
   `git ls-tree origin/main scripts/ci/job_started_hook.sh`, the runners have an
   old copy.
-- `slurm_launch.sh` (on the runner) submits `slurm_job.sh` as a whole-node job,
+- `slurm_launch.sh` (on the runner) submits `slurm_job.sh` for the model's GPUs,
   streams its log and collects its results; `slurm_job.sh` (on the node) fetches
   the PR and base commits onto node-local disk, starts the SGLang ROCm container
   and runs `run_model.py` in it. The CI scripts come from the base branch; only
