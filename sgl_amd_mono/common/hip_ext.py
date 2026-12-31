@@ -9,6 +9,7 @@ import functools
 import hashlib
 import json
 import os
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -22,6 +23,31 @@ _BUILT = "built"
 def cache_dir() -> Path:
     default = Path.home() / ".cache" / "sgl_amd_mono"
     return Path(os.environ.get("SGLANG_AMD_MONO_CACHE_DIR") or default)
+
+
+def write_cached_text(path: Path, text: str) -> None:
+    """Atomically ensure ``path`` contains ``text`` using a unique temp file
+    (safe across containers sharing a cache directory and PID namespace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = text.encode("utf-8")
+    if path.is_file() and path.read_bytes() == payload:
+        return
+    tmp_name: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_name = f.name
+            f.write(payload)
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            Path(tmp_name).unlink(missing_ok=True)
 
 
 @functools.cache
