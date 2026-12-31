@@ -173,6 +173,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         )
     if cfg.speculative_algorithm is not None and (
         cfg.speculative_eagle_topk != 1
+        or cfg.speculative_num_steps is None
         or cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
     ):
         reasons.append("MTP verifies one draft chain: topk 1, draft tokens = steps + 1")

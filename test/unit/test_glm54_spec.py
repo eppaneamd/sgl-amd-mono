@@ -102,6 +102,7 @@ def test_the_checkpoint_s_config_is_served():
         (dict(cfg={"enable_unified_memory": True}), "--enable-unified-memory"),
         (dict(cfg={"speculative_eagle_topk": 2}), "one draft chain"),
         (dict(cfg={"speculative_num_draft_tokens": 6}), "one draft chain"),
+        (dict(cfg={"speculative_num_steps": None}), "one draft chain"),
     ],
 )
 def test_a_mismatch_is_named(change, named):
