@@ -11,18 +11,17 @@ the dense layers' MLPs, the tail's logits and each MTP draft step against SGLang
 NextN included; the hidden states a covered step returns; and a fault on one rank
 that stops the server before any token of the failed step is sent."""
 
-import contextlib
 import os
 import re
 import tempfile
 import time
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import requests
 import torch
+from e2e_utils import PR_FAST, SKIP_PR_FAST, LoggedServerMixin, read_log_since
 from glm53_server import ARGS, ENV, MODEL, MTP, TP2_ARGS
 from prefill_match import assert_matches_prefill
 from sglang.test.sgl_eval_utils import run_sgl_eval
@@ -96,10 +95,6 @@ def _flush_cache() -> None:
     requests.post(
         DEFAULT_URL_FOR_TEST + "/flush_cache", params={"timeout": 30}, timeout=40
     ).raise_for_status()
-
-
-def _read_log_since(path: str, offset: int) -> str:
-    return Path(path).read_bytes()[offset:].decode("utf-8", errors="replace")
 
 
 def _assert_check_log(
@@ -207,9 +202,9 @@ def _check_on_server(
                 timeout=600,
             )
             r.raise_for_status()
-    log = _read_log_since(err.name, err_pos) + _read_log_since(out.name, out_pos)
+    log = read_log_since(err.name, err_pos) + read_log_since(out.name, out_pos)
     if kv is not None:
-        full_log = _read_log_since(err.name, 0) + _read_log_since(out.name, 0)
+        full_log = read_log_since(err.name, 0) + read_log_since(out.name, 0)
         case.assertIn(f"'kv_cache_dtype': '{kv}'", full_log)
     _assert_check_log(
         case,
@@ -223,18 +218,31 @@ def _check_on_server(
     )
 
 
-class TestMonokernelDecode(CustomTestCase):
+class TestMonokernelDecode(LoggedServerMixin, CustomTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.process = _launch(
-            extra_args=["--enable-return-hidden-states", "--watchdog-timeout", "1200"]
+        cls._launch_logged_server(
+            lambda log: _launch(
+                extra_args=[
+                    "--enable-return-hidden-states",
+                    "--watchdog-timeout",
+                    "1200",
+                ],
+                log=log,
+            )
         )
 
-    @classmethod
-    def tearDownClass(cls):
-        if getattr(cls, "process", None) is not None:
-            terminate_and_kill_process_tree(cls.process)
+    def test_a_the_tested_batches_run_the_monokernels(self):
+        # Routing is fixed at startup; prevents silent fallback to SGLang's normal path.
+        log = read_log_since(self.err.name) + read_log_since(self.out.name)
+        self.assertIn(
+            "monokernel glm53_hip on gfx950 runs decode steps of batch size "
+            f"{list(spec.ROWS)}",
+            log,
+        )
+        self.assertIn(f"steps of up to {MAX_ROWS} rows run them", log)
 
+    @SKIP_PR_FAST
     def test_gsm8k_past_the_largest_width(self):
         # 20 requests at a time: the batch steps past 16 rows as it fills, and back
         # as it drains
@@ -243,18 +251,20 @@ class TestMonokernelDecode(CustomTestCase):
         self.assertGreater(metrics["score"], GSM8K_BOUND)
 
     def test_covered_steps_match_prefill(self):
-        # one graph per batch (ignore_eos keeps its rows): 2, 3, 7, 11 and 16 rows
-        # (widths 2, 4, 8, 12 and 16, pad rows at 3, 7 and 11). Each graph reads its
-        # own page table; with the cache flushed, a graph replayed first on another's
-        # reads none of this batch's pages
-        for rows in (2, 3, 7, 11, 16):
+        # one graph per batch (ignore_eos keeps its rows): boundary widths on fast
+        # PR (2, 7, MAX_ROWS) and all 5 widths (2, 3, 7, 11, 16) in full mode. Each
+        # graph reads its own page table; with the cache flushed, a graph replayed
+        # first on another's reads none of this batch's pages
+        rows_list = (2, 7, MAX_ROWS) if PR_FAST else (2, 3, 7, 11, 16)
+        max_new_tokens = 256 if PR_FAST else 512
+        for rows in rows_list:
             _flush_cache()
             assert_matches_prefill(
                 MODEL,
                 KL_BOUND,
                 rows,
                 **KL_OWN,
-                max_new_tokens=512,
+                max_new_tokens=max_new_tokens,
                 trust_remote_code=True,
             )
 
@@ -291,6 +301,7 @@ class TestMonokernelDecode(CustomTestCase):
         self.assertGreaterEqual(hits, rows - 1)
 
 
+@SKIP_PR_FAST
 class TestMonokernelMtp(CustomTestCase):
     process = None
 
@@ -337,23 +348,15 @@ class TestMonokernelMtp(CustomTestCase):
         )
 
 
-class _MonokernelCheckDecode:
+class _MonokernelCheckDecode(LoggedServerMixin):
     """Shared eager ``SGLANG_AMD_MONO_CHECK`` plain-decode server mixin."""
 
     recipe = ARGS
-    process = None
 
     @classmethod
     def setUpClass(cls):
-        stack = contextlib.ExitStack()
-        try:
-            cls.out = stack.enter_context(
-                tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".out")
-            )
-            cls.err = stack.enter_context(
-                tempfile.NamedTemporaryFile("w+", encoding="utf-8", suffix=".err")
-            )
-            cls.process = _launch(
+        cls._launch_logged_server(
+            lambda log: _launch(
                 extra_env={"SGLANG_AMD_MONO_CHECK": "1"},
                 extra_args=[
                     "--disable-decode-cuda-graph",
@@ -361,26 +364,13 @@ class _MonokernelCheckDecode:
                     "--watchdog-timeout",
                     "1200",
                 ],
-                log=(cls.out, cls.err),
+                log=log,
                 args=cls.recipe,
             )
-        except BaseException:
-            stack.close()
-            raise
-        cls._log_stack = stack
-
-    @classmethod
-    def tearDownClass(cls):
-        try:
-            if cls.process is not None:
-                terminate_and_kill_process_tree(cls.process)
-                cls.process = None
-        finally:
-            if getattr(cls, "_log_stack", None) is not None:
-                cls._log_stack.close()
-                cls._log_stack = None
+        )
 
 
+@SKIP_PR_FAST
 class TestMonokernelCheckDecode(_MonokernelCheckDecode, CustomTestCase):
     """Plain-decode ``SGLANG_AMD_MONO_CHECK`` tests sharing one eager server."""
 
@@ -421,6 +411,7 @@ class TestMonokernelCheckDecode(_MonokernelCheckDecode, CustomTestCase):
         )
 
 
+@SKIP_PR_FAST
 class TestMonokernelCheck(CustomTestCase):
     # the server recipe the checks launch
     recipe = ARGS
@@ -510,6 +501,7 @@ class TestMonokernelCheck(CustomTestCase):
                 terminate_and_kill_process_tree(process)
 
 
+@SKIP_PR_FAST
 @unittest.skipUnless(MXFP4, "TP2 serves the MXFP4 checkpoint only")
 class TestMonokernelCheckDecodeTp2(_MonokernelCheckDecode, CustomTestCase):
     """Plain-decode ``SGLANG_AMD_MONO_CHECK`` at TP2 sharing one eager server."""
@@ -550,6 +542,7 @@ class TestMonokernelCheckDecodeTp2(_MonokernelCheckDecode, CustomTestCase):
         )
 
 
+@SKIP_PR_FAST
 @unittest.skipUnless(MXFP4, "TP2 serves the MXFP4 checkpoint only")
 class TestMonokernelCheckTp2(CustomTestCase):
     """MTP ``SGLANG_AMD_MONO_CHECK`` at TP2 (``TP2_ARGS``: FP8 KV, Triton DSA) at
@@ -595,6 +588,7 @@ def _lm_head() -> torch.Tensor:
         return f.get_tensor("lm_head.weight")
 
 
+@SKIP_PR_FAST
 class TestMonokernelFault(CustomTestCase):
     expect_server_exit = True
 

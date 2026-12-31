@@ -1,5 +1,5 @@
 """One job of the AMD PR test, nightly or weekly run: one model's checks, inside
-the SGLang ROCm container on a whole CI node.
+the SGLang ROCm container on a CI node.
 
     python3 scripts/ci/run_model.py --mode pr --model deepseek_v41 \\
         --checks server-startup,server-tests,kernel-tests,kernel-speed \\
@@ -30,9 +30,10 @@ differ only in the package or in ``--enable-amd-monokernel``. Sides:
 
 A model whose ``models.py`` entry merged before its package has no base package;
 its off side is its server-speed base. (A model new in the PR is not run at all:
-``models.py`` comes from the base branch.) Kernel tests run with
-MONO_CI_QUICK_KERNELS=1, at the widths each test picks as representative, except
-in the weekly run, which sweeps every width.
+``models.py`` comes from the base branch.) Outside the weekly run, kernel tests
+run with MONO_CI_QUICK_KERNELS=1 at representative widths; default PR runs
+(without CI_FULL=1) also set MONO_CI_PR_FAST=1 so e2e suites run a single
+routing+KL server and kernel suites check boundary widths at the served TP size.
 """
 
 import argparse
@@ -97,6 +98,9 @@ IMAGE_BAKED_MONO_SRC = "/sgl-workspace/sgl-amd-mono"
 # The requests server-startup sends.
 STARTUP_REQUESTS = 8
 CONCURRENCY = os.environ.get("MONO_CI_CONCURRENCY")
+# Exit code of ``--speed later`` when server-speed has to run in a separate
+# whole-node job (slurm_launch.sh reads it).
+SPEED_LATER = 75
 
 # Node-local persistent kernel caches (/cache/kernels/<image-slug>-<sha8>/),
 # shared across PRs on the same ROCm image.
@@ -697,6 +701,11 @@ class Run:
             "accuracy": {},
             "routing": {},
         }
+        if args.speed == "only":
+            self.result = json.loads((self.out / "result.json").read_text())
+            self.result["speed_node"] = os.uname().nodename
+            self.result.pop("finished", None)
+        self.speed_later = False
         self.installed = None  # the checkout install() last installed
         self.install_failed = {}  # checkout -> why its install failed
         self.mono_cache_dir: Path | None = None
@@ -1206,19 +1215,23 @@ class Run:
         # (its dependencies may move a package the versions below name)
         self.sh(f"pip install -q {SGL_EVAL}", "setup")
         try:
-            self.result["versions"] = versions(a.pr, a.base, a.mode)
+            run_versions = versions(a.pr, a.base, a.mode)
         except Exception as e:  # never the job's failure
-            self.result["versions"] = {}
+            run_versions = {}
             self.log(f"Env not read: {type(e).__name__}: {e}")
+        # Preserve Stage-1 provenance in result["versions"]; record Stage-2 separately.
+        self.result["speed_versions" if a.speed == "only" else "versions"] = (
+            run_versions
+        )
         self.log("Env:")
-        for name, value in self.result["versions"].items():
+        for name, value in run_versions.items():
             self.log(f"  {name}: {value}")
         kernel_cache: KernelCache | None = None
         try:
             kernel_cache = setup_kernel_cache(
                 Path(a.cache),
                 self.result["image"],
-                toolchain=self.result["versions"],
+                toolchain=run_versions,
                 log=self.log,
             )
         except OSError as e:
@@ -1235,11 +1248,25 @@ class Run:
             if a.mode != "weekly":
                 # the weekly run sweeps every width
                 os.environ["MONO_CI_QUICK_KERNELS"] = "1"
+            if a.mode == "pr" and not os.environ.get("CI_FULL"):
+                # fast PR gate: single-server e2e + boundary kernel widths
+                os.environ["MONO_CI_PR_FAST"] = "1"
+            else:
+                os.environ.pop("MONO_CI_PR_FAST", None)
             res = self.result["checks"]
             failed = None
             for name in self.checks:
+                if a.speed == "only" and name != "server-speed":
+                    continue
                 if failed:
                     res[name] = {"state": NOT_RUN, "detail": f"`{failed}` failed"}
+                    continue
+                if (
+                    (a.speed, name) == ("later", "server-speed")
+                    and self.m.get("concurrency")
+                    and not why
+                ):
+                    self.speed_later = True
                     continue
                 t0 = time.time()
                 try:
@@ -1582,6 +1609,14 @@ def main():
         help=f"the job's checks, comma-separated: {', '.join(CHECKS)}",
     )
     ap.add_argument("--mode", choices=("pr", "nightly", "weekly"), default="pr")
+    ap.add_argument(
+        "--speed",
+        choices=("with", "later", "only"),
+        default="with",
+        help="server-speed: with the other checks; left to a later whole-node job "
+        f"(exit code {SPEED_LATER} if it has to run); or that job: only it, added "
+        "to the result.json in --out",
+    )
     args = ap.parse_args()
     if args.model != "common" and args.model not in MODELS:
         sys.exit(f"unknown model {args.model}")
@@ -1597,8 +1632,11 @@ def main():
         run.result["error"] = f"{type(e).__name__}: {e}"
         run.log(run.result["error"])
     finally:
-        run.result["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        if not run.speed_later or "error" in run.result:
+            run.result["finished"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         run.save()
+    if run.speed_later and "error" not in run.result:
+        sys.exit(SPEED_LATER)
 
 
 if __name__ == "__main__":

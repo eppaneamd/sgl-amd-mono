@@ -9,6 +9,8 @@ the list, scripts/ci/README.md the table). A PR runs the entries whose
 
 An entry's fields, and the check each feeds:
 
+* ``tp``, and ``job_gpus`` where a test needs more: the GPUs the job gets (read
+  from the base branch, so a PR that needs more changes them first);
 * ``kernel_tests``: kernel-tests;
 * ``microbench`` (kernel timing scripts): kernel-speed;
 * ``recipe`` (a module under ``test/e2e`` and its argument list; or ``env`` /
@@ -31,7 +33,7 @@ runs its kernel tests; the report names what it could not run.
 # The CI nodes' GPU.
 GPU = "mi355x"
 
-# Tests every PR runs, on any change.
+# Tests every PR runs, on any change. test_guard_multi_rank.py runs at TP4.
 COMMON_KERNEL_TESTS = [
     "test/kernels/test_guard_hip.py",
     "test/kernels/test_guard_multi_rank.py",
@@ -60,21 +62,30 @@ CHECKS = {
 
 
 def checks_for(
-    model: str, run: str = "pr", speed: bool = False, accuracy: bool = False
+    model: str,
+    run: str = "pr",
+    speed: bool = False,
+    accuracy: bool = False,
+    full: bool = False,
 ):
     """The checks a job runs, in order. ``run``: pr, nightly or weekly. ``speed``
-    and ``accuracy`` add server-speed and server-accuracy in a PR; the nightly has
-    server-accuracy (GSM8K) and one-sided server-speed (main against the cached
-    monokernel-off reference), and the weekly run runs every benchmark on and off.
-    The nightly and weekly start with the sgl-amd-mono baked into the SGLang image."""
+    and ``accuracy`` add server-speed and server-accuracy in a PR; ``full`` keeps
+    ``server-startup`` as its own check even when ``e2e_tests`` already verify
+    startup routing (the default fast PR gate folds ``server-startup`` into
+    ``server-tests``). The nightly has server-accuracy (GSM8K) and one-sided
+    server-speed (main against the cached monokernel-off reference), and the
+    weekly run runs every benchmark on and off. The nightly and weekly start with
+    the sgl-amd-mono baked into the SGLang image."""
     main = run != "pr"
     if model == "common":
         # the same in every run; the CPU job (cpu-tests.yml) is a PR's first look
         baked = ["image-baked-mono-unit-tests"] if main else []
         return [*baked, "unit-tests", "kernel-tests"]
+    has_e2e = bool(MODELS.get(model, {}).get("e2e_tests"))
+    startup = ["server-startup"] if (main or full or not has_e2e) else []
     checks = [
         *(["image-baked-mono-server-startup"] if main else []),
-        "server-startup",
+        *startup,
         "server-tests",
         "kernel-tests",
         "kernel-speed",
@@ -84,6 +95,18 @@ def checks_for(
     if speed or main:
         checks.append("server-speed")
     return checks
+
+
+def job_gpus(model: str) -> int:
+    """The GPUs a job of ``model`` asks the cluster for: the entry's ``job_gpus``
+    if set (a kernel test runs at a larger TP than the server), else its ``tp``;
+    4 for ``common`` (test_guard_multi_rank.py), 8 for anything else. A kernel test
+    that needs more GPUs than the job has skips itself, so raise ``job_gpus`` with
+    such a test."""
+    if model == "common":
+        return 4
+    m = MODELS.get(model)
+    return int(m.get("job_gpus", m["tp"])) if m else 8
 
 
 # Paths whose change triggers the canary gate (or every model with `run-ci-all`).
@@ -111,9 +134,10 @@ ISL, OSL, RANGE_RATIO, PROMPTS_PER_SLOT = 8192, 1024, 0.8, 10
 # the same build and server recipe. GSM8K (all 1319 questions) gates: the two runs
 # are compared question by question (exact McNemar test), and a significant loss
 # with the monokernels on fails. The others have too few questions to gate on;
-# a score more than ``warn`` below the off run's is a warning. A PR and the nightly
-# run GSM8K (a PR GPQA too with the `run-ci-extra` label), and the weekly run
-# (Saturdays) runs all of them. AIME26 x4 is the costliest (~23K tokens an answer).
+# a score more than ``warn`` below the off run's is a warning. The nightly runs
+# GSM8K, a PR runs GSM8K when opted in (``run-ci-accuracy`` / ``run-ci-full``, and
+# GPQA too with ``run-ci-extra``), and the weekly run (Saturdays) runs all of them.
+# AIME26 x4 is the costliest (~23K tokens an answer).
 EVALS = {
     # max tokens: room for a thinking model's whole answer. Repeats are explicit:
     # sgl-eval's own defaults are 8 for GPQA and 16 for AIME.
@@ -143,9 +167,9 @@ TEXT_EVALS = ["gsm8k", "gpqa", "aime26"]
 
 
 def evals_for(model: dict, run: str, extra: bool = False):
-    """The benchmarks server-accuracy runs for ``model``: GSM8K in a PR (GPQA too
-    with ``extra``, the run-ci-extra label) and in the nightly, all of them in the
-    weekly run."""
+    """The benchmarks server-accuracy runs for ``model``: GSM8K in the nightly and
+    in a PR with server-accuracy enabled (GPQA too with ``extra``, the run-ci-extra
+    label), and all of them in the weekly run."""
     names = model.get("evals", [])
     if run == "weekly":
         return names
@@ -181,6 +205,9 @@ SPEED_TYPES = ("Perf",)
 MODELS = {
     "ergo": {
         "name": "Amazon Ergo",
+        "nightly": True,
+        # set from the first weekly report
+        "baseline": {},
         "packages": ["ergo"],
         "archs": ["ErgoForCausalLM", "DSparkDraftModel"],
         "tp": 8,
@@ -204,7 +231,6 @@ MODELS = {
     },
     "deepseek_v41": {
         "name": "DeepSeek-V4.1-Flash",
-        # Phase 1 of the nightly
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
@@ -294,7 +320,6 @@ MODELS = {
     },
     "glm53": {
         "name": "GLM-5.3",
-        # Phase 1 of the nightly
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
@@ -381,8 +406,9 @@ MODELS = {
     },
     "glm53_mxfp4_tp2": {
         "name": "GLM-5.3 (MXFP4), TP2",
-        # Weekly run only: its TP2 and MXFP4 kernel cases run under glm53 on every PR.
-        # A dispatch with models=glm53_mxfp4_tp2 still runs it on a PR.
+        # Weekly run only: its TP2 kernel cases run under glm53 on nightly, weekly,
+        # and run-ci-full (fast PR checks served TP8). A dispatch with
+        # models=glm53_mxfp4_tp2 still runs it on a PR.
         "pr": False,
         "weekly": True,
         "packages": ["glm53"],
@@ -390,7 +416,7 @@ MODELS = {
         "tp": 2,
         "paths": {"GLM_53_MODEL_PATH": "amd/GLM-5.3-Quark-MXFP4-AttnFP8"},
         "recipe": ("glm53_server", "TP2_ARGS"),
-        # test_glm53_kernels.py, its TP2 cases included, runs under glm53.
+        # test_glm53_kernels.py runs its TP2 cases under glm53 on nightly/weekly/run-ci-full.
         "kernel_tests": [],
         # The recipe serves without MTP; the serving test launches its own MTP4 and
         # MTP6 servers (glm53_tp2_mtp_server.py) for the verify steps of up to 12 rows
@@ -405,8 +431,7 @@ MODELS = {
     },
     "glm53_flash": {
         "name": "GLM-5.3-Flash",
-        # the weekly run (Saturdays) only: the PR test covers every change to it
-        "weekly": True,
+        "nightly": True,
         # set from the first weekly report
         "baseline": {},
         "packages": ["glm53_flash"],
@@ -415,6 +440,8 @@ MODELS = {
             "Glm5NextForConditionalGenerationNextN",
         ],
         "tp": 4,
+        # test_glm53_flash_kernels.py checks the layer at TP2, TP4 and TP8
+        "job_gpus": 8,
         "paths": {"GLM_53_FLASH_MODEL_PATH": "amd/GLM-5.3-Flash-Quark-MXFP4"},
         "recipe": ("glm53_flash_server", "ARGS"),
         "kernel_tests": [
@@ -487,8 +514,9 @@ MODELS = {
     },
     "kimi_k31": {
         "name": "Kimi-K3.1",
-        # the weekly run (Saturdays)
-        "weekly": True,
+        "nightly": True,
+        # set from the first weekly report
+        "baseline": {},
         "packages": ["kimi_k31", "kimi_k3"],
         "archs": ["KimiK31ForConditionalGeneration", "DFlash2DraftModel"],
         "tp": 8,
@@ -571,6 +599,8 @@ MODELS = {
         "packages": ["qwen35_a17b"],
         "archs": ["Qwen3_5MoeForConditionalGeneration", "Qwen3_5ForCausalLMMTP"],
         "tp": 4,
+        # its server tests pin their servers to GPUs 4-7
+        "job_gpus": 8,
         "paths": {"QWEN35_FP8_MODEL_PATH": "Qwen/Qwen3.5-397B-A17B-FP8"},
         # InferenceX MI355X FP8: EAGLE, 3 steps, top-1, 4 draft tokens; ARGS_CI
         # lifts its 9236-token context so the accuracy benchmarks fit
@@ -609,7 +639,6 @@ MODELS = {
     },
     "qwen38_flash_next": {
         "name": "Qwen3.8-Flash-Next (MXFP4)",
-        # Phase 1 of the nightly
         "nightly": True,
         # set from the first weekly report
         "baseline": {},
@@ -707,6 +736,9 @@ if __name__ == "__main__":
             served = [m for k, m in MODELS.items() if k == sys.argv[2]]
         served = [m["paths"] for m in served if not m.get("blocked")]
         print(*sorted({repo for paths in served for repo in paths.values()}))
+    # `python3 models.py gpus MODEL`: the GPUs its job asks for
+    elif len(sys.argv) == 3 and sys.argv[1] == "gpus":
+        print(job_gpus(sys.argv[2]))
     # `python3 models.py nightly|weekly [--models a,b] [--speed]`: the
     # run's matrix, as JSON: [{model, checks}], the checks comma-separated. Without
     # --models: `common`, the models marked ``nightly`` and, in the weekly run,
@@ -736,5 +768,6 @@ if __name__ == "__main__":
         print(json.dumps(matrix))
     else:
         sys.exit(
-            "usage: models.py paths MODEL|all | nightly|weekly [--models a,b] [--speed]"
+            "usage: models.py paths MODEL|all | gpus MODEL"
+            " | nightly|weekly [--models a,b] [--speed]"
         )
